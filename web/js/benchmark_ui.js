@@ -383,6 +383,9 @@ function connectEventStream() {
         // |actual - scheduled| must stay inside the belt's deadline window.
         // (The 3D twin's own animation can drop frames; it never decides this.)
         const windowUs = factory.getDeadlineWindowMs() * 1000.0;
+        // abs_jitter_us includes the full lateness of a decision that arrived after its target
+        // (late_decision), so a shot that was ordered 1.36 s too late is counted as LATE here.
+        const lateDecision = msg.late_decision === true;
         const onTime = absJ <= windowUs;
         const modeKey = "QNX8";
         const bucket = state.bench[modeKey];
@@ -410,11 +413,12 @@ function connectEventStream() {
           ? `<span class="log-hit">\u2713 ON TIME C0${msg.nozzle}</span>`
           : `<span class="log-miss">\u2717 LATE C0${msg.nozzle}</span>`;
 
+        const lateTag = lateDecision ? ` &middot; <span class="log-miss">decision late (target already past)</span>` : "";
         const origin = msg.origin === "QNX_VISION" ? " &middot; QNX vision" : msg.origin === "GPIO_SENSOR" ? " &middot; PIR gate" : "";
         const gpio = msg.gpio ? ` &middot; GPIO ${Number(msg.gpio_us).toFixed(0)}\u03BCs` : "";
         appendLog(
           "pulse-log",
-          `${tag} QNX #${msg.item_id} ${msg.material} &middot; ${jText}${origin}${gpio}`
+          `${tag} QNX #${msg.item_id} ${msg.material} &middot; ${jText}${lateTag}${origin}${gpio}`
         );
 
         updateBenchmarkStatsUI();

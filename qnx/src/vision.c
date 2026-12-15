@@ -98,8 +98,36 @@ static inline void yuv_to_rgb(int y, int u, int v, uint8_t *dst) {
     dst[3] = 255;
 }
 
+/* Bytes one row needs for `width` pixels (0 = unknown format). Packed YUV reads whole 2-pixel groups. */
+static size_t min_row_bytes(vision_fmt_t fmt, int width) {
+    size_t w = (size_t)width;
+    switch (fmt) {
+    case VFMT_RGBA:
+    case VFMT_BGRA: return w * 4;
+    case VFMT_RGB:  return w * 3;
+    case VFMT_YUYV:
+    case VFMT_UYVY: return ((w + 1) & ~(size_t)1) * 2;
+    case VFMT_NV12: return w;
+    default:        return 0;
+    }
+}
+
 int vision_submit_frame(const vision_frame_t *f) {
-    if (!f || !f->data || f->width < 2 || f->height < 2 || f->stride <= 0) return -1;
+    if (!f || !f->data || f->width < 2 || f->height < 2 || f->width > 16384 || f->height > 16384 || f->stride <= 0) return -1;
+    size_t row_min = min_row_bytes(f->fmt, f->width);
+    if (row_min == 0 || (size_t)f->stride < row_min) return -1; /* stride must cover the width */
+    if (f->fmt == VFMT_NV12) {
+        size_t uv_row_min = ((size_t)f->width + 1) & ~(size_t)1;
+        if (f->uv_stride <= 0 || (size_t)f->uv_stride < uv_row_min) return -1;
+    }
+    if (f->data_len) { /* caller told us how much is readable: every row we may touch must lie inside it */
+        size_t last = (size_t)(f->height - 1) * (size_t)f->stride + row_min;
+        if (last > f->data_len) return -1;
+        if (f->fmt == VFMT_NV12) {
+            size_t uv_last = f->uv_offset + (size_t)((f->height - 1) >> 1) * (size_t)f->uv_stride + (((size_t)f->width + 1) & ~(size_t)1);
+            if (f->uv_offset > f->data_len || uv_last > f->data_len) return -1;
+        }
+    }
 
     pthread_mutex_lock(&g_mb_mu);
     if (g_pending_ready) g_dropped++; /* previous frame never processed: latest frame wins */
@@ -272,6 +300,9 @@ static int segment_and_classify(const uint8_t *src, bool live) {
                     if (g_classifier(src, W, H, b->x0, b->y0, b->x1, b->y1, mat, sizeof(mat), &noz, &conf) &&
                         noz >= 1 && noz <= OPTISORT_NUM_NOZZLES) {
                         snprintf(b->material, sizeof(b->material), "%s", mat);
+                        for (char *c = b->material; *c; c++) { /* printed into JSON: keep it to safe characters */
+                            if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '_' || *c == '-' || *c == ' ')) *c = '_';
+                        }
                         b->nozzle = noz;
                         b->confidence = conf;
                     }

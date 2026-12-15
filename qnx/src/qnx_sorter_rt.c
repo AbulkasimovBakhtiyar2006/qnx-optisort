@@ -19,15 +19,26 @@
  *        developed while the QNX 8.0 QEMU target is not running.
  *      - It is not a benchmark: the dashboard never times it or compares it with QNX.
  *
- * Protocol (TCP, one JSON object per line):
+ * Protocol (TCP, one JSON object per line, one client at a time):
+ *   -> {"cmd":"AUTH","token":"STR"}   must be the first line of a connection when a token is set
+ *      (--token STR or env OPTISORT_TOKEN). Answer {"event":"AUTH","ok":true} and then STATUS; any
+ *      other first line, a wrong token, or no line within 3 s -> {"event":"AUTH","ok":false} (silent on
+ *      timeout) and the connection is closed. Nothing else is sent before authentication succeeded.
+ *      Without a token the server is open and accepts an AUTH line (answers ok) at any time.
  *   -> {"cmd":"PING"} {"cmd":"STATUS"} {"cmd":"RESET_STATS"} {"cmd":"SET_STRESS","threads":N}
  *   -> {"cmd":"SCHEDULE_SORT","item_id":..,"material":"..","nozzle":1..3,"delay_us":..}
  *   -> {"cmd":"SET_BELT","speed_mm_s":2400}
  *   -> {"cmd":"SYNC","t_client":<number>}                       <- {"event":"SYNC",..,"t_qnx_ns":..}
  *   -> {"cmd":"FRAME","w":160,"h":100,"fmt":"RGBA","len":64000,"seq":N,"ts_ns":T,"live":0,"gate":1}
  *      followed by exactly `len` raw bytes (ts_ns is the capture time on this target's
- *      CLOCK_MONOTONIC, 0 = time of arrival)
- *   <- STATUS, FIRE_NOZZLE, VISION, SORT_SCHEDULED, SENSOR_TRIGGER, TELEMETRY, SYNC events
+ *      CLOCK_MONOTONIC, 0 = time of arrival). w,h must be 2..4096 and len == w*h*bytes_per_pixel,
+ *      otherwise the payload is consumed and ignored; len > MAX_FRAME_BYTES closes the connection.
+ *   <- AUTH, STATUS, FIRE_NOZZLE, VISION, SORT_SCHEDULED, SENSOR_TRIGGER, TELEMETRY, SYNC events
+ *      FIRE_NOZZLE: jitter_us = actual - requested target, so a decision that came too late shows its
+ *      full lateness; "late_decision":true when the target was already past when it was scheduled.
+ *      STATUS / TELEMETRY: "tx_dropped" = event lines dropped because the send queue was full.
+ *   Events never block the controller: they are queued and written by a sender thread; a client that
+ *   stops reading (no progress for ~1 s) is disconnected so the next client can be served.
  */
 
 #ifdef __QNXNTO__
@@ -43,6 +54,7 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -52,6 +64,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -82,6 +95,16 @@
 #define MAX_STRESS_THRS  16
 #define DEFAULT_PORT     9100
 #define MAX_FRAME_BYTES  (640 * 480 * 4)
+#define MAX_DIM          4096       /* FRAME width / height limit */
+#define TOKEN_MAX        128
+#define TOKEN_BUF        (TOKEN_MAX + 2)   /* zero padded: constant-time compare over the whole buffer */
+#define AUTH_TIMEOUT_NS  3000000000ULL
+
+#define TX_LINE_MAX      2048       /* longest event line (incl. '\n') */
+#define TX_CRIT_SLOTS    64         /* FIRE_NOZZLE, STATUS, SORT_SCHEDULED, ... */
+#define TX_BULK_SLOTS    16         /* VISION, TELEMETRY: dropped first */
+#define TX_STALL_MS      1000       /* SO_SNDTIMEO: a client that takes nothing for this long is cut off */
+#define TX_LINE_DEADLINE_NS 3000000000ULL /* ... and so is one that trickles a single line for this long */
 
 typedef struct {
     bool     in_use;
@@ -91,6 +114,7 @@ typedef struct {
     char     origin[16];
     uint64_t scheduled_ns;
     uint64_t delay_us;
+    bool     late_decision; /* target was already past when scheduled */
 #ifdef __QNXNTO__
     timer_t  qnx_timer;
     bool     timer_created;
@@ -99,8 +123,28 @@ typedef struct {
 
 static sort_job_t       g_jobs[MAX_SLOTS];
 static pthread_mutex_t  g_jobs_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t  g_client_mu = PTHREAD_MUTEX_INITIALIZER;
-static int              g_client_fd = -1;
+static char             g_token[TOKEN_BUF];   /* access token, zero padded */
+static bool             g_token_set = false;
+static const char      *g_bind_addr = "0.0.0.0";
+
+/* TX path state, all guarded by g_tx_mu. Rings are preallocated: no malloc on the send path. */
+typedef struct {
+    unsigned  head, count, cap;
+    uint16_t *len;
+    char    (*buf)[TX_LINE_MAX];
+} tx_ring_t;
+static char       g_txc_buf[TX_CRIT_SLOTS][TX_LINE_MAX];
+static uint16_t   g_txc_len[TX_CRIT_SLOTS];
+static char       g_txb_buf[TX_BULK_SLOTS][TX_LINE_MAX];
+static uint16_t   g_txb_len[TX_BULK_SLOTS];
+static tx_ring_t  g_txc = {0, 0, TX_CRIT_SLOTS, g_txc_len, g_txc_buf};
+static tx_ring_t  g_txb = {0, 0, TX_BULK_SLOTS, g_txb_len, g_txb_buf};
+static pthread_mutex_t g_tx_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_tx_cv = PTHREAD_COND_INITIALIZER;      /* sender: data or client available */
+static pthread_cond_t  g_tx_idle_cv = PTHREAD_COND_INITIALIZER; /* owner: sender left send() */
+static int             g_client_fd = -1;   /* fd the sender may write to; owned (closed) by the accept thread only */
+static bool            g_tx_sending = false;
+static uint64_t        g_tx_dropped = 0;
 static volatile int     g_running = 1;
 static volatile int     g_stress_target = 0;
 static volatile uint64_t g_stress_ops = 0;
@@ -166,35 +210,146 @@ void optisort_set_prio(int policy, int prio) {
 #endif
 }
 
+/* Client-supplied strings get echoed into JSON: keep only characters that need no escaping. */
+static void sanitize_token_str(char *s) {
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ' ')) *s = '_';
+    }
+}
+
 void belt_geometry_get(belt_geometry_t *out) {
     pthread_mutex_lock(&g_geo_mu);
     *out = g_geo;
     pthread_mutex_unlock(&g_geo_mu);
 }
 
+static void tx_ring_clear(tx_ring_t *r) {
+    r->head = r->count = 0;
+}
+
+/* Queue a line. Only a memcpy under g_tx_mu, never any socket I/O, so it is safe from the prio-63 thread. */
 void send_json_line(const char *json_line) {
-    pthread_mutex_lock(&g_client_mu);
-    if (g_client_fd >= 0) {
-        size_t len = strlen(json_line);
-        size_t off = 0;
-        while (off < len) {
-            ssize_t n = send(g_client_fd, json_line + off, len - off, 0);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                close(g_client_fd);
-                g_client_fd = -1;
-                break;
-            }
-            off += (size_t)n;
-        }
+    size_t len = strlen(json_line);
+    bool bulk = strncmp(json_line, "{\"event\":\"VISION\"", 16) == 0 ||
+                strncmp(json_line, "{\"event\":\"TELEMETRY\"", 20) == 0;
+
+    pthread_mutex_lock(&g_tx_mu);
+    if (g_client_fd < 0 || len == 0) {
+        pthread_mutex_unlock(&g_tx_mu);
+        return;
     }
-    pthread_mutex_unlock(&g_client_mu);
+    tx_ring_t *r = bulk ? &g_txb : &g_txc;
+    if (len > TX_LINE_MAX || json_line[len - 1] != '\n' || r->count >= r->cap) {
+        g_tx_dropped++;
+        pthread_mutex_unlock(&g_tx_mu);
+        return;
+    }
+    unsigned slot = (r->head + r->count) % r->cap;
+    memcpy(r->buf[slot], json_line, len);
+    r->len[slot] = (uint16_t)len;
+    r->count++;
+    pthread_cond_signal(&g_tx_cv);
+    pthread_mutex_unlock(&g_tx_mu);
+}
+
+static uint64_t tx_dropped_count(void) {
+    pthread_mutex_lock(&g_tx_mu);
+    uint64_t d = g_tx_dropped;
+    pthread_mutex_unlock(&g_tx_mu);
+    return d;
+}
+
+/* Blocking write of one line with a stall timeout (SO_SNDTIMEO on the socket). false = client is gone or stuck. */
+static bool tx_write_all(int fd, const char *p, size_t len) {
+    uint64_t deadline = monotonic_ns() + TX_LINE_DEADLINE_NS;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, p + off, len - off, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false; /* EAGAIN = SO_SNDTIMEO expired: the client does not read */
+        }
+        off += (size_t)n;
+        if (off < len && monotonic_ns() > deadline) return false;
+    }
+    return true;
+}
+
+/* The only thread that writes events to the socket. It never closes the fd (the accept thread owns it);
+ * on a dead or stalled client it shutdown()s the socket so the reader thread notices and cleans up. */
+static void *sender_thread(void *arg) {
+    (void)arg;
+    optisort_name_thread("tx_sender");
+    optisort_set_prio(SCHED_RR, PRIO_SENDER);
+    char line[TX_LINE_MAX];
+
+    pthread_mutex_lock(&g_tx_mu);
+    while (g_running) {
+        tx_ring_t *r = NULL;
+        if (g_client_fd >= 0) r = g_txc.count ? &g_txc : (g_txb.count ? &g_txb : NULL);
+        if (!r) {
+            pthread_cond_wait(&g_tx_cv, &g_tx_mu);
+            continue;
+        }
+        size_t len = r->len[r->head];
+        memcpy(line, r->buf[r->head], len);
+        r->head = (r->head + 1) % r->cap;
+        r->count--;
+        int fd = g_client_fd;
+        g_tx_sending = true;
+        pthread_mutex_unlock(&g_tx_mu); /* never hold the queue lock across send() */
+
+        bool ok = tx_write_all(fd, line, len);
+
+        pthread_mutex_lock(&g_tx_mu);
+        if (!ok && g_client_fd == fd) {
+            fprintf(stderr, "[QNX-RT] client stalled or gone: disconnecting\n");
+            g_client_fd = -1;
+            tx_ring_clear(&g_txc);
+            tx_ring_clear(&g_txb);
+            shutdown(fd, SHUT_RDWR); /* fd is still open: the owner waits for g_tx_sending == false */
+        }
+        g_tx_sending = false;
+        pthread_cond_broadcast(&g_tx_idle_cv);
+    }
+    pthread_mutex_unlock(&g_tx_mu);
+    return NULL;
+}
+
+/* Owner thread: start sending events to fd (after authentication). Whatever was queued before is stale. */
+static void tx_attach(int fd) {
+    pthread_mutex_lock(&g_tx_mu);
+    tx_ring_clear(&g_txc);
+    tx_ring_clear(&g_txb);
+    g_client_fd = fd;
+    pthread_mutex_unlock(&g_tx_mu);
+}
+
+/* Owner thread: stop sending, drop queued lines, make sure the sender is out of send() on this fd.
+ * The caller closes fd afterwards, so it can never be closed twice or reused while the sender uses it. */
+static void tx_detach(int fd) {
+    pthread_mutex_lock(&g_tx_mu);
+    if (g_client_fd == fd) g_client_fd = -1;
+    tx_ring_clear(&g_txc);
+    tx_ring_clear(&g_txb);
+    pthread_mutex_unlock(&g_tx_mu);
+    shutdown(fd, SHUT_RDWR); /* wakes a send() blocked on a stalled client */
+    pthread_mutex_lock(&g_tx_mu);
+    while (g_tx_sending) pthread_cond_wait(&g_tx_idle_cv, &g_tx_mu);
+    pthread_mutex_unlock(&g_tx_mu);
+}
+
+/* Reply on a not (yet) authenticated connection; bypasses the queue, which is attached to nobody. */
+static void direct_send(int fd, const char *s) {
+    (void)!send(fd, s, strlen(s), 0);
 }
 
 static void record_and_emit_fire(int slot_idx, uint64_t actual_ns, uint64_t gpio_ns) {
     int item_id, nozzle;
     char material[24], origin[16];
     uint64_t sched_ns, delay_us;
+    bool late_decision;
 
     pthread_mutex_lock(&g_jobs_mu);
     if (slot_idx < 0 || slot_idx >= MAX_SLOTS || !g_jobs[slot_idx].in_use) {
@@ -205,6 +360,7 @@ static void record_and_emit_fire(int slot_idx, uint64_t actual_ns, uint64_t gpio
     nozzle   = g_jobs[slot_idx].nozzle;
     sched_ns = g_jobs[slot_idx].scheduled_ns;
     delay_us = g_jobs[slot_idx].delay_us;
+    late_decision = g_jobs[slot_idx].late_decision;
     snprintf(material, sizeof(material), "%s", g_jobs[slot_idx].material);
     snprintf(origin, sizeof(origin), "%s", g_jobs[slot_idx].origin);
     g_jobs[slot_idx].in_use = false;
@@ -241,7 +397,7 @@ static void record_and_emit_fire(int slot_idx, uint64_t actual_ns, uint64_t gpio
              "\"nozzle\":%d,\"delay_us\":%llu,\"jitter_us\":%.2f,\"abs_jitter_us\":%.2f,"
              "\"avg_jitter_us\":%.2f,\"max_jitter_us\":%.2f,\"total_fired\":%llu,"
              "\"stress_threads\":%d,\"rtos\":%s,\"prio\":%d,\"origin\":\"%s\","
-             "\"gpio\":%s,\"gpio_us\":%.2f,\"os\":\"%s\"}\n",
+             "\"gpio\":%s,\"gpio_us\":%.2f,\"late_decision\":%s,\"os\":\"%s\"}\n",
              item_id, material, nozzle,
              (unsigned long long)delay_us,
              signed_jitter_us, abs_jitter_us, avg_jitter_us, max_j,
@@ -250,6 +406,7 @@ static void record_and_emit_fire(int slot_idx, uint64_t actual_ns, uint64_t gpio
              is_rtos ? "true" : "false",
              prio, origin,
              gpio_ns ? "true" : "false", (double)gpio_ns / 1000.0,
+             late_decision ? "true" : "false",
              g_os_banner);
     send_json_line(out);
 }
@@ -355,7 +512,11 @@ static void *qnx_rt_actuator_thread(void *arg) {
 
 int schedule_sort_abs(int item_id, const char *material, int nozzle, uint64_t target_ns, const char *origin) {
     uint64_t now_ns = monotonic_ns();
-    if (target_ns < now_ns) target_ns = now_ns; /* already late: fire immediately, lateness gets reported */
+    /* Already late: arm the timer for "now" (fires immediately) but keep the requested target as
+     * scheduled_ns, so the jitter reported at fire time contains the full lateness. */
+    bool late = target_ns < now_ns;
+    uint64_t arm_ns = late ? now_ns : target_ns;
+    if (arm_ns == 0) arm_ns = 1; /* an all-zero it_value would disarm the timer instead of firing it */
 
     pthread_mutex_lock(&g_jobs_mu);
     int slot = -1;
@@ -386,14 +547,16 @@ int schedule_sort_abs(int item_id, const char *material, int nozzle, uint64_t ta
     g_jobs[slot].item_id      = item_id;
     g_jobs[slot].nozzle       = nozzle;
     g_jobs[slot].scheduled_ns = target_ns;
-    g_jobs[slot].delay_us     = (target_ns - now_ns) / 1000ULL;
-    snprintf(g_jobs[slot].material, sizeof(g_jobs[slot].material), "%s", material);
+    g_jobs[slot].delay_us     = late ? 0 : (target_ns - now_ns) / 1000ULL;
+    g_jobs[slot].late_decision = late;
+    snprintf(g_jobs[slot].material, sizeof(g_jobs[slot].material), "%s", material ? material : "UNKNOWN");
+    sanitize_token_str(g_jobs[slot].material);
     snprintf(g_jobs[slot].origin, sizeof(g_jobs[slot].origin), "%s", origin ? origin : "BRIDGE");
 
     struct itimerspec its;
     memset(&its, 0, sizeof(its));
-    its.it_value.tv_sec  = (time_t)(target_ns / 1000000000ULL);
-    its.it_value.tv_nsec = (long)(target_ns % 1000000000ULL);
+    its.it_value.tv_sec  = (time_t)(arm_ns / 1000000000ULL);
+    its.it_value.tv_nsec = (long)(arm_ns % 1000000000ULL);
 
     int rc = timer_settime(g_jobs[slot].qnx_timer, TIMER_ABSTIME, &its, NULL);
     if (rc != 0) {
@@ -411,13 +574,15 @@ static void *posix_timer_wait_fn(void *arg) {
     int slot = (int)(intptr_t)arg;
 
     uint64_t target_ns = 0;
+    bool valid = false;
     pthread_mutex_lock(&g_jobs_mu);
     if (slot >= 0 && slot < MAX_SLOTS && g_jobs[slot].in_use) {
         target_ns = g_jobs[slot].scheduled_ns;
+        valid = true;
     }
     pthread_mutex_unlock(&g_jobs_mu);
 
-    if (target_ns == 0) return NULL;
+    if (!valid) return NULL;
 
     uint64_t now_ns = monotonic_ns();
     if (target_ns > now_ns) {
@@ -435,7 +600,7 @@ static void *posix_timer_wait_fn(void *arg) {
 
 int schedule_sort_abs(int item_id, const char *material, int nozzle, uint64_t target_ns, const char *origin) {
     uint64_t now_ns = monotonic_ns();
-    if (target_ns < now_ns) target_ns = now_ns;
+    bool late = target_ns < now_ns; /* the timer thread skips the sleep; scheduled_ns keeps the requested target */
 
     pthread_mutex_lock(&g_jobs_mu);
     int slot = -1;
@@ -453,8 +618,10 @@ int schedule_sort_abs(int item_id, const char *material, int nozzle, uint64_t ta
     g_jobs[slot].item_id      = item_id;
     g_jobs[slot].nozzle       = nozzle;
     g_jobs[slot].scheduled_ns = target_ns;
-    g_jobs[slot].delay_us     = (target_ns - now_ns) / 1000ULL;
-    snprintf(g_jobs[slot].material, sizeof(g_jobs[slot].material), "%s", material);
+    g_jobs[slot].delay_us     = late ? 0 : (target_ns - now_ns) / 1000ULL;
+    g_jobs[slot].late_decision = late;
+    snprintf(g_jobs[slot].material, sizeof(g_jobs[slot].material), "%s", material ? material : "UNKNOWN");
+    sanitize_token_str(g_jobs[slot].material);
     snprintf(g_jobs[slot].origin, sizeof(g_jobs[slot].origin), "%s", origin ? origin : "BRIDGE");
     pthread_mutex_unlock(&g_jobs_mu);
 
@@ -504,8 +671,9 @@ static bool extract_json_int64(const char *line, const char *key, int64_t *out) 
     p++;
     while (*p == ' ' || *p == '\t') p++;
     char *endp = NULL;
+    errno = 0;
     long long v = strtoll(p, &endp, 10);
-    if (endp == p) return false;
+    if (endp == p || errno == ERANGE) return false; /* no digits, or does not fit int64 */
     *out = (int64_t)v;
     return true;
 }
@@ -566,12 +734,12 @@ static void emit_status(void) {
              "\"stress_threads\":%d,\"total_fired\":%llu,"
              "\"avg_jitter_us\":%.2f,\"max_jitter_us\":%.2f,"
              "\"cycles_per_sec\":%llu,\"belt_speed_m_s\":%.3f,"
-             "\"camera\":\"%s\",\"caps\":%s,\"hw\":%s,\"vision\":%s}\n",
+             "\"tx_dropped\":%llu,\"camera\":\"%s\",\"caps\":%s,\"hw\":%s,\"vision\":%s}\n",
              is_rtos ? "true" : "false",
              prio, g_os_banner, g_stress_target,
              (unsigned long long)total, avg_j, max_j,
              (unsigned long long)cps, geo.belt_speed_m_s,
-             camera_qnx_describe(), caps, hw, vis);
+             (unsigned long long)tx_dropped_count(), camera_qnx_describe(), caps, hw, vis);
     send_json_line(buf);
 }
 
@@ -590,9 +758,9 @@ static void *telemetry_thread(void *arg) {
         char buf[1024];
         snprintf(buf, sizeof(buf),
                  "{\"event\":\"TELEMETRY\",\"t_qnx_ns\":%llu,\"stress_threads\":%d,"
-                 "\"stress_ops_per_s\":%llu,\"hw\":%s,\"vision\":%s}\n",
+                 "\"stress_ops_per_s\":%llu,\"tx_dropped\":%llu,\"hw\":%s,\"vision\":%s}\n",
                  (unsigned long long)monotonic_ns(), g_stress_target,
-                 (unsigned long long)(ops - last_ops), hw, vis);
+                 (unsigned long long)(ops - last_ops), (unsigned long long)tx_dropped_count(), hw, vis);
         last_ops = ops;
         send_json_line(buf);
     }
@@ -631,14 +799,36 @@ static vision_fmt_t parse_fmt(const char *s, int *bpp) {
     return VFMT_RGBA;
 }
 
-/* Returns the number of raw payload bytes that follow this line (FRAME), else 0. */
-static size_t handle_command_line(const char *line, vision_frame_t *pending_frame) {
+/* Constant-time token compare over the whole zero-padded buffers. */
+static bool token_matches(const char *given) {
+    unsigned char d = 0;
+    for (size_t i = 0; i < TOKEN_BUF; i++) d |= (unsigned char)(given[i] ^ g_token[i]);
+    return d == 0;
+}
+
+static bool auth_line_ok(const char *line) {
+    char cmd[32] = {0};
+    char tok[TOKEN_BUF];
+    memset(tok, 0, sizeof(tok));
+    if (!extract_json_str(line, "cmd", cmd, sizeof(cmd)) || strcmp(cmd, "AUTH") != 0) return false;
+    extract_json_str(line, "token", tok, sizeof(tok)); /* up to TOKEN_MAX+1 chars: a longer one can never match */
+    bool ok = token_matches(tok);
+    memset(tok, 0, sizeof(tok));
+    return ok;
+}
+
+/* Returns the number of raw payload bytes that follow this line (FRAME), else 0.
+ * *drop_conn is set when the stream cannot be kept in sync and the connection must be closed. */
+static size_t handle_command_line(const char *line, vision_frame_t *pending_frame, bool *drop_conn) {
     char cmd[32] = {0};
     if (!extract_json_str(line, "cmd", cmd, sizeof(cmd))) {
         return 0;
     }
 
-    if (strcmp(cmd, "PING") == 0 || strcmp(cmd, "STATUS") == 0) {
+    if (strcmp(cmd, "AUTH") == 0) {
+        send_json_line("{\"event\":\"AUTH\",\"ok\":true}\n"); /* already authenticated (or no token set) */
+        emit_status();
+    } else if (strcmp(cmd, "PING") == 0 || strcmp(cmd, "STATUS") == 0) {
         emit_status();
     } else if (strcmp(cmd, "RESET_STATS") == 0) {
         pthread_mutex_lock(&g_jobs_mu);
@@ -676,6 +866,7 @@ static size_t handle_command_line(const char *line, vision_frame_t *pending_fram
         extract_json_int64(line, "nozzle", &nozzle);
         extract_json_int64(line, "delay_us", &delay_us);
         extract_json_str(line, "material", material, sizeof(material));
+        sanitize_token_str(material);
         if (delay_us < 1000) delay_us = 1000;
         if (delay_us > 10000000) delay_us = 10000000;
         if (nozzle < 1 || nozzle > OPTISORT_NUM_NOZZLES) nozzle = 1;
@@ -685,33 +876,43 @@ static size_t handle_command_line(const char *line, vision_frame_t *pending_fram
     } else if (strcmp(cmd, "FRAME") == 0) {
         int64_t w = 0, h = 0, len = 0, seq = 0, ts = 0, live = 0, gate = 1;
         char fmt[8] = "RGBA";
-        extract_json_int64(line, "w", &w);
-        extract_json_int64(line, "h", &h);
-        extract_json_int64(line, "len", &len);
+        bool have_len = extract_json_int64(line, "len", &len);
+        bool have_w = extract_json_int64(line, "w", &w);
+        bool have_h = extract_json_int64(line, "h", &h);
         extract_json_int64(line, "seq", &seq);
         extract_json_int64(line, "ts_ns", &ts);
         extract_json_int64(line, "live", &live);
         extract_json_int64(line, "gate", &gate);
         extract_json_str(line, "fmt", fmt, sizeof(fmt));
+        memset(pending_frame, 0, sizeof(*pending_frame)); /* width == 0: payload is consumed and ignored */
+        /* Without a usable length we cannot tell where the payload ends, and a huge one must not make
+         * us swallow unbounded data: either way the stream is lost, so close the connection. */
+        if (!have_len || len < 0 || len > MAX_FRAME_BYTES) {
+            *drop_conn = true;
+            return 0;
+        }
+        if (len == 0) return 0;
         int bpp = 4;
-        memset(pending_frame, 0, sizeof(*pending_frame));
-        pending_frame->fmt = parse_fmt(fmt, &bpp);
-        pending_frame->width = (int)w;
-        pending_frame->height = (int)h;
-        pending_frame->stride = (int)(w * bpp);
-        pending_frame->seq = (uint32_t)seq;
-        pending_frame->ts_ns = ts > 0 ? (uint64_t)ts : 0;
-        pending_frame->live = live != 0;
-        pending_frame->gate = gate != 0;
-        pending_frame->source = "net";
-        if (len <= 0 || len > MAX_FRAME_BYTES) return (size_t)(len > 0 ? len : 0); /* skip it */
-        if (w <= 0 || h <= 0 || w * h * bpp != len) pending_frame->width = 0;   /* consume, ignore */
+        vision_fmt_t vf = parse_fmt(fmt, &bpp);
+        /* Bound w and h first (then w*h*bpp <= 4096*4096*4 cannot overflow), then compare with len. */
+        if (have_w && have_h && w >= 2 && w <= MAX_DIM && h >= 2 && h <= MAX_DIM && w * h * bpp == len) {
+            pending_frame->fmt = vf;
+            pending_frame->width = (int)w;
+            pending_frame->height = (int)h;
+            pending_frame->stride = (int)(w * bpp);
+            pending_frame->seq = (uint32_t)seq;
+            pending_frame->ts_ns = ts > 0 ? (uint64_t)ts : 0;
+            pending_frame->live = live != 0;
+            pending_frame->gate = gate != 0;
+            pending_frame->source = "net";
+        }
         return (size_t)len;
     }
     return 0;
 }
 
-/* One bridge connection: newline-delimited JSON commands, FRAME commands carry a binary payload. */
+/* One bridge connection: newline-delimited JSON commands, FRAME commands carry a binary payload.
+ * With a token set, nothing is attached to the TX path (so nothing is sent) until AUTH succeeded. */
 static void serve_client(int cfd, uint8_t *frame_buf) {
     char line[4096];
     size_t line_len = 0;
@@ -719,8 +920,26 @@ static void serve_client(int cfd, uint8_t *frame_buf) {
     vision_frame_t frame;
     memset(&frame, 0, sizeof(frame));
     uint8_t rbuf[65536];
+    bool authed = !g_token_set;
+    uint64_t auth_deadline_ns = monotonic_ns() + AUTH_TIMEOUT_NS;
+
+    if (authed) {
+        tx_attach(cfd);
+        emit_status();
+    }
 
     while (g_running) {
+        if (!authed) {
+            uint64_t now = monotonic_ns();
+            if (now >= auth_deadline_ns) {
+                fprintf(stderr, "[QNX-RT] auth timeout: closing connection\n");
+                return;
+            }
+            struct pollfd pfd = {cfd, POLLIN, 0};
+            int pr = poll(&pfd, 1, (int)((auth_deadline_ns - now) / 1000000ULL) + 1);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) continue; /* timeout is handled at the top of the loop */
+        }
         ssize_t n = recv(cfd, rbuf, sizeof(rbuf), 0);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
@@ -728,14 +947,15 @@ static void serve_client(int cfd, uint8_t *frame_buf) {
         while (i < (size_t)n) {
             if (payload_left > 0) {
                 size_t take = (size_t)n - i < payload_left ? (size_t)n - i : payload_left;
-                if (payload_total <= MAX_FRAME_BYTES) memcpy(frame_buf + payload_have, rbuf + i, take);
+                memcpy(frame_buf + payload_have, rbuf + i, take); /* payload_total <= MAX_FRAME_BYTES */
                 payload_have += take;
                 payload_left -= take;
                 i += take;
                 if (payload_left == 0) {
-                    if (frame.width > 0 && payload_total <= MAX_FRAME_BYTES) {
+                    if (frame.width > 0) {
                         if (frame.ts_ns == 0) frame.ts_ns = monotonic_ns();
                         frame.data = frame_buf;
+                        frame.data_len = payload_total;
                         vision_submit_frame(&frame);
                     }
                     payload_have = payload_total = 0;
@@ -743,32 +963,59 @@ static void serve_client(int cfd, uint8_t *frame_buf) {
                 continue;
             }
             char c = (char)rbuf[i++];
-            if (c == '\n') {
+            if (c == '\n' || line_len >= sizeof(line) - 1) {
+                bool too_long = c != '\n';
                 line[line_len] = '\0';
-                if (line_len > 2) {
-                    size_t follow = handle_command_line(line, &frame);
-                    if (follow > 0) {
-                        payload_left = payload_total = follow;
-                        payload_have = 0;
+                if (!authed) {
+                    if (too_long || !auth_line_ok(line)) {
+                        fprintf(stderr, "[QNX-RT] auth failed: closing connection\n");
+                        direct_send(cfd, "{\"event\":\"AUTH\",\"ok\":false}\n");
+                        return;
                     }
+                    authed = true;
+                    tx_attach(cfd);
+                    send_json_line("{\"event\":\"AUTH\",\"ok\":true}\n");
+                    emit_status();
+                    line_len = 0;
+                    continue;
                 }
-                line_len = 0;
-            } else if (line_len < sizeof(line) - 1) {
-                line[line_len++] = c;
+                if (too_long) {
+                    line_len = 0; /* oversized line: drop it */
+                } else {
+                    if (line_len > 2) {
+                        bool drop = false;
+                        size_t follow = handle_command_line(line, &frame, &drop);
+                        if (drop) {
+                            fprintf(stderr, "[QNX-RT] bad FRAME length: closing connection\n");
+                            return;
+                        }
+                        if (follow > 0) {
+                            payload_left = payload_total = follow;
+                            payload_have = 0;
+                        }
+                    }
+                    line_len = 0;
+                }
             } else {
-                line_len = 0; /* oversized line: drop it */
+                line[line_len++] = c;
             }
         }
     }
 }
 
 static void print_usage(const char *argv0) {
-    printf("usage: %s [--port N] [--stress N] [--fixed-prio-hazard]\n"
+    printf("usage: %s [--port N] [--bind ADDR] [--token STR] [--stress N] [--fixed-prio-hazard]\n"
            "          [--camera UNIT] [--belt-camera] [--list-cameras]\n"
            "          [--tflite-model FILE --tflite-labels FILE]\n"
            "          [--sensor-gate] [--no-gpio] [--valve1 GPIO] [--valve2 GPIO] [--valve3 GPIO]\n"
            "          [--valve-ms MS] [--servo GPIO] [--presence GPIO] [--us-trig GPIO] [--us-echo GPIO]\n"
-           "          [--thermal PATH]\n", argv0);
+           "          [--thermal PATH]\n"
+           "  --bind ADDR   IPv4 address to listen on (default 0.0.0.0; QEMU port forwarding needs it)\n"
+           "  --token STR   shared secret: the first line of every connection must be\n"
+           "                {\"cmd\":\"AUTH\",\"token\":\"STR\"} (max %d chars, no quote or backslash).\n"
+           "                Falls back to env OPTISORT_TOKEN (preferred: argv is visible in ps).\n"
+           "                Without a token anybody who can reach the port controls the valves.\n",
+           argv0, TOKEN_MAX);
     fputs(camera_qnx_usage(), stdout);
     fputs(frame_dump_usage(), stdout);
 }
@@ -778,6 +1025,7 @@ int main(int argc, char **argv) {
     hw_config_t hw_cfg;
     hw_config_defaults(&hw_cfg);
     bool list_cameras = false;
+    const char *token_arg = NULL;
 
     for (int i = 1; i < argc; i++) {
         int used = hw_parse_arg(&hw_cfg, argc, argv, i);
@@ -787,6 +1035,10 @@ int main(int argc, char **argv) {
             i += used - 1;
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
+            g_bind_addr = argv[++i];
+        } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
+            token_arg = argv[++i];
         } else if (strcmp(argv[i], "--stress") == 0 && i + 1 < argc) {
             int s = atoi(argv[++i]);
             if (s < 0) s = 0;
@@ -818,6 +1070,24 @@ int main(int argc, char **argv) {
     if (list_cameras) {
         camera_list_units();
         return 0;
+    }
+
+    if (!token_arg) token_arg = getenv("OPTISORT_TOKEN");
+    if (token_arg && token_arg[0]) {
+        if (strlen(token_arg) > TOKEN_MAX || strchr(token_arg, '"') || strchr(token_arg, '\\')) {
+            fprintf(stderr, "error: token must be at most %d characters and contain no quote or backslash\n", TOKEN_MAX);
+            return 2;
+        }
+        memset(g_token, 0, sizeof(g_token));
+        memcpy(g_token, token_arg, strlen(token_arg));
+        g_token_set = true;
+    }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    if (inet_pton(AF_INET, g_bind_addr, &addr.sin_addr) != 1) {
+        fprintf(stderr, "error: --bind expects an IPv4 address, got '%s'\n", g_bind_addr);
+        return 2;
     }
 
     signal(SIGPIPE, SIG_IGN);
@@ -903,6 +1173,12 @@ int main(int argc, char **argv) {
     for (int i = 0; i < MAX_STRESS_THRS; i++) {
         pthread_create(&stress_tids[i], NULL, stress_worker_fn, (void *)(intptr_t)i);
     }
+    pthread_t tx_tid;
+    if (pthread_create(&tx_tid, NULL, sender_thread, NULL) != 0) {
+        perror("pthread_create sender_thread failed");
+        return 1;
+    }
+    pthread_detach(tx_tid);
     pthread_t tel_tid;
     if (pthread_create(&tel_tid, NULL, telemetry_thread, NULL) == 0) pthread_detach(tel_tid);
 
@@ -920,11 +1196,7 @@ int main(int argc, char **argv) {
     int opt = 1;
     setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port        = htons((uint16_t)port);
+    addr.sin_port = htons((uint16_t)port);
 
     if (bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind");
@@ -940,7 +1212,12 @@ int main(int argc, char **argv) {
     printf("================================================================\n");
     printf(" QNX-OptiSort XR | Real-Time Actuator Controller\n");
     printf(" OS Kernel : %s\n", g_os_banner);
-    printf(" Listening : 0.0.0.0:%d  (Initial Stress Workers: %d)\n", port, g_stress_target);
+    printf(" Listening : %s:%d  (Initial Stress Workers: %d)\n", g_bind_addr, port, g_stress_target);
+    printf(" Access    : %s\n", g_token_set ? "token required (first line must be AUTH)" : "OPEN, NO TOKEN");
+    if (!g_token_set) {
+        fprintf(stderr, "[QNX-RT] WARNING: no access token set (--token STR or OPTISORT_TOKEN): anybody who can reach %s:%d "
+                        "can fire the valves. Set a token before exposing this port.\n", g_bind_addr, port);
+    }
     printf(" Features  : %s camera=%s\n", caps, camera_qnx_describe());
     printf("================================================================\n");
     fflush(stdout);
@@ -956,22 +1233,16 @@ int main(int argc, char **argv) {
         int nodelay = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
-        pthread_mutex_lock(&g_client_mu);
-        if (g_client_fd >= 0) {
-            close(g_client_fd);
-        }
-        g_client_fd = cfd;
-        pthread_mutex_unlock(&g_client_mu);
+        int keepalive = 1;
+        setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+        struct timeval snd_to = {TX_STALL_MS / 1000, (TX_STALL_MS % 1000) * 1000};
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_to, sizeof(snd_to));
 
-        emit_status();
+        /* Clients are served one at a time: the previous one is gone (or was cut off by the sender)
+         * before this one is accepted, and nothing is sent to it until it has authenticated. */
         serve_client(cfd, frame_buf);
-
-        pthread_mutex_lock(&g_client_mu);
-        if (g_client_fd == cfd) {
-            close(g_client_fd);
-            g_client_fd = -1;
-        }
-        pthread_mutex_unlock(&g_client_mu);
+        tx_detach(cfd); /* no more sends on cfd, sender out of send() ... */
+        close(cfd);     /* ... and only now is the fd closed, by its owner */
     }
 
     close(srv_fd);

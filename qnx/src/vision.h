@@ -40,6 +40,7 @@ typedef struct {
     bool           live;       /* true: free-standing camera (background from the border), false: belt camera */
     bool           gate;       /* run the trigger gate and schedule ejections from this frame */
     const char    *source;     /* "net", "camapi", ... */
+    size_t         data_len;   /* bytes readable at data; 0 = unknown (trusted in-process buffer), otherwise checked */
 } vision_frame_t;
 
 /* Optional classifier hook (TensorFlow Lite). Gets the 160x100 RGBA frame and a blob box;

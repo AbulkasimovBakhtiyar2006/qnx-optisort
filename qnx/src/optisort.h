@@ -21,13 +21,18 @@
 #define PRIO_SENSORS    40  /* SCHED_FIFO, GPIO edge pulses + ultrasonic echo      */
 #define PRIO_VISION     30  /* SCHED_RR,   pixel classifier on camera frames       */
 #define PRIO_CAMERA     31  /* SCHED_RR,   Sensor Framework buffer events          */
+#define PRIO_SENDER     25  /* SCHED_RR,   only thread that writes to the socket: above the link/telemetry threads so
+                             * FIRE_NOZZLE reaches the bridge promptly, below vision/camera/sensors so network I/O
+                             * can never delay classification or edge handling (it cannot touch the prio-63 valve) */
 #define PRIO_LINK       20  /* SCHED_RR,   TCP link to the bridge (commands, camera frames) */
 #define PRIO_TELEMETRY  12  /* SCHED_RR,   1 Hz telemetry (above the load, or it starves) */
 #define PRIO_STRESS     10  /* SCHED_RR,   our own synthetic load                  */
 
 uint64_t monotonic_ns(void);
 
-/* Send one '\n'-terminated JSON line to the connected bridge (thread-safe, no-op when nobody is connected). */
+/* Queue one '\n'-terminated JSON line (<= 2048 bytes) for the connected bridge. Thread-safe, never blocks on
+ * the network (copy into a preallocated ring, bounded critical section); a sender thread does the I/O.
+ * No-op when nobody is connected; dropped and counted in tx_dropped when the ring is full. */
 void send_json_line(const char *json_line);
 
 /* Schedule an ejection at an absolute CLOCK_MONOTONIC time. Returns 0 on success. */
