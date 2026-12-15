@@ -1,0 +1,18 @@
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+
+# Local QNX SDP credentials, installers, and large VM images (never commit secrets or GB images)
+.qnx_setup/
+*.kev
+*.raw
+*.qcow2
+*.vmdk
+
+# Compiled host/target binaries & local dev TLS certs
+build/
+certs/
+__pycache__/
+*.pyc
+

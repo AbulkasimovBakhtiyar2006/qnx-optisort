@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QNX 8.0 // CODELAB — Deterministic Vision-to-Actuator Sorting</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #0a0b0d;
+      --sidebar: #0f1115;
+      --card: #15181e;
+      --line: #282d37;
+      --orange: #10b981;
+      --phosphor: #2ee59d;
+      --fg: #eceff4;
+      --muted: #828a99;
+      --mono: "JetBrains Mono", "SF Mono", Menlo, monospace;
+      --ui: "Inter", -apple-system, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: var(--ui);
+      background: var(--bg);
+      color: var(--fg);
+      display: flex;
+      min-height: 100vh;
+    }
+    aside {
+      width: 310px;
+      background: var(--sidebar);
+      border-right: 1px solid var(--line);
+      padding: 20px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+    .tag {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: #fff;
+      background: var(--orange);
+      padding: 3px 8px;
+      width: fit-content;
+      margin-bottom: 6px;
+    }
+    aside h1 { font-size: 16px; line-height: 1.35; margin-bottom: 12px; }
+    .step-btn {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 10px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      text-align: left;
+      cursor: pointer;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+    .step-btn .num {
+      width: 22px; height: 22px;
+      background: var(--card);
+      border: 1px solid var(--line);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10.5px;
+      flex-shrink: 0;
+    }
+    .step-btn.active {
+      background: var(--card);
+      border-color: var(--line);
+      border-left: 3px solid var(--orange);
+      color: var(--fg);
+    }
+    .step-btn.active .num {
+      background: var(--orange);
+      border-color: var(--orange);
+      color: #fff;
+    }
+    main {
+      flex: 1;
+      max-width: 880px;
+      padding: 38px 46px;
+    }
+    .step-pane { display: none; }
+    .step-pane.active { display: block; }
+    .meta {
+      font-family: var(--mono);
+      color: var(--orange);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      margin-bottom: 8px;
+      text-transform: uppercase;
+    }
+    h2 { font-size: 25px; margin-bottom: 16px; letter-spacing: -0.01em; }
+    p { line-height: 1.65; color: #c7cedb; margin-bottom: 14px; font-size: 15px; }
+    ul, ol { margin: 0 0 16px 22px; line-height: 1.65; color: #c7cedb; font-size: 15px; }
+    code { font-family: var(--mono); font-size: 0.88em; color: var(--phosphor); }
+    pre {
+      background: #06080b;
+      border: 1px solid var(--line);
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: #dce4f2;
+      margin-bottom: 18px;
+    }
+    .callout {
+      background: rgba(46, 229, 157, 0.07);
+      border: 1px solid rgba(46, 229, 157, 0.28);
+      border-left: 3px solid var(--phosphor);
+      padding: 12px 15px;
+      margin-bottom: 18px;
+      font-size: 14px;
+      color: #d6f5e7;
+    }
+    .nav-row {
+      display: flex;
+      justify-content: space-between;
+      margin-top: 28px;
+      padding-top: 18px;
+      border-top: 1px solid var(--line);
+    }
+    .nav-btn {
+      height: 36px;
+      padding: 0 16px;
+      border: 1px solid var(--line);
+      background: var(--card);
+      color: var(--fg);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+    }
+    .nav-btn.primary {
+      background: var(--orange);
+      border-color: var(--orange);
+      color: #fff;
+    }
+  </style>
+</head>
+<body>
+  <aside>
+    <span class="tag">QNX SDP 8.0 // CODELAB</span>
+    <h1>Deterministic Vision-to-Actuator Conveyor Control</h1>
+    <button class="step-btn active" data-step="0"><span class="num">01</span> Why RTOS Determinism Matters</button>
+    <button class="step-btn" data-step="1"><span class="num">02</span> Pixel-Only Vision</button>
+    <button class="step-btn" data-step="2"><span class="num">03</span> QNX 8.0 Kernel Timer Pulses</button>
+    <button class="step-btn" data-step="3"><span class="num">04</span> secpol &amp; mkifs System Image</button>
+    <button class="step-btn" data-step="4"><span class="num">05</span> Build with qcc &amp; Boot QEMU</button>
+    <button class="step-btn" data-step="5"><span class="num">06</span> Meta Quest 3S VR Walkthrough</button>
+    <div style="margin-top:auto;padding-top:14px;">
+      <a href="/" class="nav-btn primary" style="width:100%;justify-content:center;">&larr; RETURN TO SIMULATOR</a>
+    </div>
+  </aside>
+
+  <main>
+    <section class="step-pane active" data-pane="0">
+      <div class="meta">01 // PROBLEM STATEMENT &bull; 04 MIN</div>
+      <h2>Why a Late Valve Breaks High-Speed Optical Sorting</h2>
+      <p>
+        On an industrial waste-recycling belt moving at <strong>2.4 m/s (2.4 mm/ms)</strong>, an overhead optical sensor classifies incoming scrap (aluminum/steel metal, PET polymer bottles, and lithium-ion battery cells) and schedules downstream compressed-air valves.
+      </p>
+      <p>
+        With a physical blast window of <strong>&plusmn;14 mm</strong>, the kernel must open the solenoid valve inside a strict <strong>&plusmn;5.8 ms</strong> deadline:
+      </p>
+      <ul>
+        <li><strong>The risk:</strong> if the valve opens late, the jet hits empty belt and the object lands in the wrong stream.</li>
+        <li><strong>The QNX 8.0 design:</strong> a <code>SCHED_FIFO</code> priority 63 actuator thread receives kernel-delivered <code>SIGEV_PULSE</code> timer events, so it preempts our own lower-priority stress workers when a valve is due.</li>
+      </ul>
+      <div class="callout">
+        <strong>Deliverables built in this lab:</strong> A native QNX 8.0 C controller (<code>qnx_sorter_rt.c</code>), a least-privilege <code>secpol</code> policy, an <code>mkifs</code> buildfile, and a pixel-isolated 3D VR factory cell for desktop and <strong>Meta Quest 3S</strong>.
+      </div>
+    </section>
+
+    <section class="step-pane" data-pane="1">
+      <div class="meta">02 // SENSOR ARCHITECTURE &bull; 05 MIN</div>
+      <h2>Pixel-Only Machine Vision</h2>
+      <p>
+        To match real factory hardware, <code>web/js/cv_pipeline.js</code> has <strong>zero access</strong> to 3D scene meshes or coordinates:
+      </p>
+      <ol>
+        <li>An orthographic overhead gantry camera renders a raw <code>256&times;160</code> RGBA buffer over the belt (or captures live physical video via <code>EXT CAMERA</code>).</li>
+        <li>Four hardware pixel filters (<code>RGB</code>, <code>SPECULAR</code>, <code>SOBEL</code>, <code>SPECTRAL</code>) compute Sobel gradient edges, HSV chromaticity, and metallic specular peak ratios.</li>
+        <li>When a tracked blob crosses optical gate <code>X = 156 px</code>, the calibrated distance to Chute 01/02/03 is converted into <code>delay_us</code> and dispatched to TCP <code>:9100</code> (QNX 8.0 target).</li>
+      </ol>
+      <pre>[OVERHEAD SENSOR 256x160 RGBA] ──► [PIXEL BLOB &amp; SPECULAR CLASSIFIER]
+                                                  │
+  FIRE_NOZZLE { jitter_us } ◄── [QNX 8.0 :9100] ◄─┘ SCHEDULE_SORT { delay_us }</pre>
+    </section>
+
+    <section class="step-pane" data-pane="2">
+      <div class="meta">03 // MICROKERNEL IPC &bull; 10 MIN</div>
+      <h2>QNX 8.0 Kernel Timer Pulses &amp; slog2 Telemetry</h2>
+      <p>
+        In <code>qnx/src/qnx_sorter_rt.c</code>, QNX 8.0 delivers a 16-byte microkernel pulse directly from the monotonic kernel timer interrupt into a priority-inheriting channel:
+      </p>
+      <pre>#ifdef __QNXNTO__
+#include &lt;sys/neutrino.h&gt;
+#include &lt;sys/slog2.h&gt;
+#include &lt;sys/syspage.h&gt;
+
+g_chid = ChannelCreate(_NTO_CHF_DISCONNECT);
+g_coid = ConnectAttach(ND_LOCAL_NODE, 0, g_chid, _NTO_SIDE_CHANNEL, 0);
+
+struct sigevent ev;
+SIGEV_PULSE_INIT(&amp;ev, g_coid, 63, PULSE_ACTUATOR_FIRE, slot);
+timer_create(CLOCK_MONOTONIC, &amp;ev, &amp;g_jobs[slot].qnx_timer);
+timer_settime(g_jobs[slot].qnx_timer, TIMER_ABSTIME, &amp;its, NULL);
+#endif</pre>
+      <p>
+        The dedicated actuator thread runs at <code>SCHED_FIFO</code> priority 63 and blocks on <code>MsgReceivePulse()</code>, writing structured diagnostics to <code>slogger2</code> via <code>slog2f()</code>.
+      </p>
+    </section>
+
+    <section class="step-pane" data-pane="3">
+      <div class="meta">04 // SYSTEM HARDENING &bull; 05 MIN</div>
+      <h2>QNX 8.0 secpol Policy &amp; mkifs Boot Image</h2>
+      <p>
+        <code>qnx/secpol/optisort.secpol</code> restricts elevated scheduling abilities (<code>priority:63</code>) and TCP port <code>:9100</code> binding strictly to the <code>optisort_rt_t</code> domain:
+      </p>
+      <pre>type optisort_rt_t;
+
+allow optisort_rt_t self:ability {
+    priority:63
+    clockset
+    net_bindport:9100
+};
+allow_attach optisort_rt_t /dev/slog2;
+allow_link   optisort_rt_t /dev/socket;</pre>
+    </section>
+
+    <section class="step-pane" data-pane="4">
+      <div class="meta">05 // TARGET DEPLOYMENT &bull; 08 MIN</div>
+      <h2>Cross-Compiling with qcc &amp; Booting QNX 8.0 in QEMU</h2>
+      <pre>make -C qnx host
+./scripts/install_mac_prereqs.sh
+./scripts/provision_qnx8_docker.sh
+
+# Boot live QNX 8.0 QEMU VM (:9100 &amp; SSH :8022) and deploy qnx_sorter_rt
+./scripts/run_qnx8_qemu.sh
+./scripts/deploy_to_qnx8.sh</pre>
+    </section>
+
+    <section class="step-pane" data-pane="5">
+      <div class="meta">06 // VR VERIFICATION &bull; 05 MIN</div>
+      <h2>Meta Quest 3S VR Cell &amp; Deadline Monitor</h2>
+      <pre>python3 server/bridge_server.py</pre>
+      <ul>
+        <li><strong>Desktop Console:</strong> Open <code>http://localhost:8080</code> , connect the QNX 8.0 target and raise <strong>Background CPU Stress</strong>; the <strong>Actuator Deadline Monitor</strong> counts how many of your own ejections fire inside the window.</li>
+        <li><strong>Meta Quest 3S Immersive VR:</strong> Open <code>https://&lt;HOST_LAN_IP&gt;:8443</code> in Meta Quest Browser and click <strong>ENTER VR // QUEST 3S</strong>. Stand on the operator catwalk and use Quest 3S controller laser triggers with haptic feedback to change belt speed, stress load and optical filter live!</li>
+      </ul>
+    </section>
+
+    <div class="nav-row">
+      <button id="prev-btn" class="nav-btn">&larr; PREV</button>
+      <button id="next-btn" class="nav-btn primary">NEXT STEP &rarr;</button>
+    </div>
+  </main>
+
+  <script>
+    let cur = 0;
+    const btns = [...document.querySelectorAll(".step-btn")];
+    const panes = [...document.querySelectorAll(".step-pane")];
+    function show(idx) {
+      cur = Math.max(0, Math.min(panes.length - 1, idx));
+      btns.forEach((b, i) => b.classList.toggle("active", i === cur));
+      panes.forEach((p, i) => p.classList.toggle("active", i === cur));
+      document.getElementById("prev-btn").style.visibility = cur === 0 ? "hidden" : "visible";
+      document.getElementById("next-btn").textContent = cur === panes.length - 1 ? "LAUNCH SIMULATOR" : "NEXT STEP \u2192";
+    }
+    btns.forEach((b) => b.addEventListener("click", () => show(Number(b.dataset.step))));
+    document.getElementById("prev-btn").addEventListener("click", () => show(cur - 1));
+    document.getElementById("next-btn").addEventListener("click", () => {
+      if (cur === panes.length - 1) window.location.href = "/";
+      else show(cur + 1);
+    });
+    show(0);
+  </script>
+</body>
+</html>

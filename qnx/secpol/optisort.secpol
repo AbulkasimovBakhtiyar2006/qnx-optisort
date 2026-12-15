@@ -1,0 +1,30 @@
+# QNX SDP 8.0 Security Policy (secpolcompile) — QNX-OptiSort XR
+# Isolates high-priority actuator control (optisort_rt_t) following least privilege.
+
+type optisort_rt_t;
+type telemetry_viewer_t;
+
+# Allow real-time actuator controller to elevate thread priority to SCHED_FIFO 63,
+# bind TCP port 9100 for vision-frame events, create high-resolution kernel timers,
+# and write structured diagnostics to slogger2.
+allow optisort_rt_t self:ability {
+    priority:63
+    clockset
+    prot_exec
+    net_bindport:9100
+};
+
+allow_attach optisort_rt_t /dev/slog2;
+allow_link   optisort_rt_t /dev/socket;
+
+# Raspberry Pi I/O through the QNX resource managers (hw_io.c): GPIO valves / servo / sensors
+# via the rpi-gpio resmgr, SoC temperature via rpi-thermal. Sensor Framework camera (camera_qnx.c).
+allow_open   optisort_rt_t /dev/gpio/msg:rw;
+allow_open   optisort_rt_t /dev/thermal:r;
+allow_attach optisort_rt_t /dev/camera;
+
+# Telemetry viewer can read slog2 buffers but cannot alter SCHED_FIFO priorities or fire nozzles
+allow telemetry_viewer_t self:ability {
+    nonroot
+};
+allow_open telemetry_viewer_t /dev/slog2:r;
