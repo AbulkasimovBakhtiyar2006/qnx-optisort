@@ -186,9 +186,10 @@ static int segment_and_classify(const uint8_t *src, bool live) {
     const int W = VISION_W, H = VISION_H;
 
     for (int i = 0, p = 0; p < W * H; p++, i += 4) {
-        g_luma[p] = 0.299f * src[i] + 0.587f * src[i + 1] + 0.114f * src[i + 2];
+        /* double arithmetic, float storage: exactly what the JS does with its Float32Array */
+        g_luma[p] = (float)(0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2]);
     }
-    float bg_luma = 38.0f;
+    double bg_luma = 38.0;
     if (live) {
         double sum = 0.0;
         int cnt = 0;
@@ -196,7 +197,7 @@ static int segment_and_classify(const uint8_t *src, bool live) {
             sum += g_luma[x] + g_luma[(H - 1) * W + x];
             cnt += 2;
         }
-        bg_luma = (float)(sum / (cnt > 0 ? cnt : 1));
+        bg_luma = sum / (cnt > 0 ? cnt : 1);
     }
 
     memset(g_fg, 0, sizeof(g_fg));
@@ -213,8 +214,8 @@ static int segment_and_classify(const uint8_t *src, bool live) {
                 if (y >= 15 && y <= H - 15) fg = (max_c > 68) || (sat > 0.28 && max_c > 44);
             } else if (x > 10 && x < W - 10 && y > 9 && y < H - 9) {
                 const float *L = g_luma;
-                double gx = -L[p - W - 1] + L[p - W + 1] - 2 * L[p - 1] + 2 * L[p + 1] - L[p + W - 1] + L[p + W + 1];
-                double gy = -L[p - W - 1] - 2 * L[p - W] - L[p - W + 1] + L[p + W - 1] + 2 * L[p + W] + L[p + W + 1];
+                double gx = -(double)L[p - W - 1] + L[p - W + 1] - 2.0 * L[p - 1] + 2.0 * L[p + 1] - L[p + W - 1] + L[p + W + 1];
+                double gy = -(double)L[p - W - 1] - 2.0 * L[p - W] - L[p - W + 1] + L[p + W - 1] + 2.0 * L[p + W] + L[p + W + 1];
                 double edge = fmin(255.0, hypot(gx, gy) * 0.45);
                 fg = (sat > 0.36 && max_c > 55) || (edge > 62 && fabs(L[p] - bg_luma) > 34);
             }

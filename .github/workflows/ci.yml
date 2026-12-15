@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      CC: cc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Host build with -Werror
+        run: make -C qnx host BUILD_DIR="$RUNNER_TEMP/build" CC_HOST="$CC -Werror"
+      - name: Shell syntax
+        run: |
+          for f in scripts/*.sh; do bash -n "$f"; done
+      - name: Python compile check
+        run: |
+          python3 -c "import glob; [compile(open(f).read(), f, 'exec') for f in glob.glob('server/*.py')+glob.glob('tools/*.py')+glob.glob('tests/*.py')]"
+      - name: JavaScript syntax
+        run: |
+          for f in web/js/*.js; do
+            cp "$f" "$RUNNER_TEMP/check.mjs"
+            node --check "$RUNNER_TEMP/check.mjs"
+          done
+          node --check tests/harness/cv_runner.mjs
+      - name: Tests
+        run: make -C tests
