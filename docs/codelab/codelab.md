@@ -1,7 +1,7 @@
 id: qnx8-optisort-xr-deterministic-sorting
 title: Building a Deterministic Vision-to-Actuator Conveyor Controller on QNX 8.0 with WebXR
 summary: Learn how to build a hard-deadline pneumatic actuator controller for high-speed robotic waste sorting using QNX 8.0 SCHED_FIFO priorities, SIGEV_PULSE kernel timers, slog2, secpol, and a WebXR digital twin.
-authors: QNX-OptiSort XR Team
+authors: OptiSort Team
 categories: Robotics & Industrial
 tags: intermediate
 platforms: QEMU
@@ -19,9 +19,9 @@ In industrial recycling plants, optical waste-sorting conveyors run at **2.4 to 
 
 If the valve opens late, the jet blasts empty air *after* the plastic bottle or lithium battery has already passed. The actuator therefore has a hard deadline, and it must keep meeting it while the same machine is busy with logging, network telemetry and frame buffering.
 
-In this Codelab, you will build **QNX-OptiSort XR**:
+In this Codelab, you will build **OptiSort**:
 1. A native **QNX SDP 8.0 Real-Time C Controller** (`qnx_sorter_rt.c`) utilizing `ChannelCreate()`, `timer_create(CLOCK_MONOTONIC, &SIGEV_PULSE)`, `MsgReceivePulse()`, `SCHED_FIFO` priority `63`, and `slog2`.
-2. A **QNX 8.0 `secpol` policy** and **`mkifs` buildfile** isolating the real-time actuator domain.
+2. An example **QNX 8.0 `secpol` policy** and **`mkifs` buildfile** (both compile with the SDP tools; neither has been booted, see below).
 3. A **Pixel-Only Computer Vision + Meta Quest 3S WebXR Digital Twin** that counts, for every ejection, whether your own actuator thread on the QNX 8.0 target fired inside the deadline window.
 
 <!-- ------------------------ -->
@@ -32,7 +32,7 @@ To faithfully replicate a physical industrial camera (or a wearable Meta Quest 3
 
 ```console
 [3D Conveyor / Physical Camera]
-       │  Raw 256×160 RGBA Pixels ONLY (getImageData)
+       │  Raw 160×100 RGBA Pixels ONLY (getImageData)
        ▼
 [Pixel-Only CV Filter Engine]  (Specular Metallicity / Sobel / Spectral HSV)
        │  Calibrated Optical Trigger: { material, nozzle, delay_us }
@@ -88,33 +88,36 @@ while (running) {
 ```
 
 <!-- ------------------------ -->
-## Hardening with QNX 8.0 Security Policies (secpol)
+## Security Policy and Image Buildfile (untested examples)
 Duration: 05:00
 
-QNX 8.0 enforces least-privilege security domains. In `qnx/secpol/optisort.secpol`, only `optisort_rt_t` is granted `priority:63` and port `:9100` binding:
+QNX 8.0 can confine each process to a security type. `qnx/secpol/optisort.secpol` is a small example policy: it gives the type `optisort_rt_t` the `priority:63` ability and the right to connect to the GPIO resource manager's channel. `qnx/ifs/optisort_qnx800.build` is a minimal `mkifs` buildfile that pushes the compiled policy and starts the controller.
 
 ```text
 type optisort_rt_t;
+type rpi_gpio_t;
 
 allow optisort_rt_t self:ability {
+    nonroot
     priority:63
-    clockset
-    net_bindport:9100
 };
-allow_attach optisort_rt_t /dev/slog2;
-allow_link   optisort_rt_t /dev/socket;
+allow optisort_rt_t rpi_gpio_t:channel connect;
 ```
+
+What has been checked: `./scripts/check_qnx_image.sh` compiles the policy with `secpolcompile` and the buildfile with `mkifs` from the QNX SDP 8.0. What has **not** been done: the policy was never pushed to a running system and the image was never booted. The QEMU image we run comes from `mkqnximage`, not from this buildfile. Treat both files as templates to start from.
 
 <!-- ------------------------ -->
 ## Compiling with qcc & Booting QNX 8.0 on QEMU
 Duration: 08:00
 
-Source `qnxsdp-env.sh` from QNX SDP 8.0 and compile for `aarch64le` and `x86_64`:
+Source `qnxsdp-env.sh` from QNX SDP 8.0 and build the controller for `aarch64le` and `x86_64`:
 
 ```bash
 source ~/qnx800/qnxsdp-env.sh
-qcc -Vgcc_ntoaarch64le -O2 -Wall qnx/src/qnx_sorter_rt.c -lslog2 -lsocket -o build/qnx_sorter_rt_aarch64le
+make -C qnx qnx        # or, without a local SDP: ./scripts/build_qnx.sh
 ```
+
+`make -C qnx qnx` compiles all the sources in `qnx/src/` (the controller, vision, GPIO and camera code) for both `aarch64le` and `x86_64`; compiling `qnx_sorter_rt.c` alone does not link. The binaries are written to `build/`.
 
 Generate and boot a QNX 8.0 QEMU target image with `mkqnximage`, forwarding TCP `:9100` (actuator stream) and `:8022` (SSH):
 
@@ -139,7 +142,7 @@ python3 server/bridge_server.py
 (Optional: `make -C qnx host` builds a host dev build of the controller so you can work on the UI while QEMU is down. It is not QNX, and the dashboard does not time it.)
 
 1. Open `http://localhost:8080` on desktop or `https://<YOUR_LAN_IP>:8443` inside **Meta Quest 3S Browser**.
-2. Tap **ENTER VR FACTORY** to stand beside the conveyor in immersive VR (or toggle **LIVE CAMERA HUD** to test real metallic and plastic objects on your desk using the Specular, Sobel, and Spectral filters).
+2. Click **Enter VR (Quest 3S)** to stand beside the conveyor in immersive VR. On the desktop page, click **Webcam: Off** (it then reads **Webcam: Live**) to show real objects to your webcam and try the RGB, Specular, Sobel and Spectral filters.
 3. With the QNX 8.0 target connected (badge **QNX 8.0 :9100 Live**), raise **Background CPU Stress** to 8–16 threads of our own stress workload and watch the **Actuator Deadline Monitor**: it counts how many of your actuator thread's ejections land inside the window.
 
 > Licence note: the QNX Everywhere non-commercial licence (section 4.6(i)) does not allow publishing performance evaluations of QNX itself or comparisons with other operating systems. Measuring **your own software**, as this step does, is fine.

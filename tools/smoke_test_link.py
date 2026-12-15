@@ -7,10 +7,14 @@ streams synthetic 160x100 RGBA "belt camera" frames in which a metal-grey, a pla
 a battery-red object cross the optical trigger gate. Expects the on-target vision to classify
 them (VISION), schedule them (SORT_SCHEDULED) and the actuator to fire them (FIRE_NOZZLE).
 
-    python3 tools/smoke_test_link.py [--host 127.0.0.1] [--port 9100]
+    python3 tools/smoke_test_link.py [--host 127.0.0.1] [--port 9100] [--token SECRET]
+
+If the controller was started with a token (--token / OPTISORT_TOKEN), pass the same one with
+--token or the OPTISORT_TOKEN variable: it is sent as the first line of the connection.
 """
 import argparse
 import json
+import os
 import socket
 import sys
 import threading
@@ -41,6 +45,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=9100)
+    ap.add_argument("--token", default=os.environ.get("OPTISORT_TOKEN", ""),
+                    help="controller token (default: $OPTISORT_TOKEN); sent as the AUTH line first")
     args = ap.parse_args()
 
     s = socket.create_connection((args.host, args.port), timeout=5)
@@ -74,6 +80,8 @@ def main():
     def send(obj):
         s.sendall((json.dumps(obj) + "\n").encode())
 
+    if args.token:
+        send({"cmd": "AUTH", "token": args.token})  # must be the first line of the connection
     send({"cmd": "PING"})
     send({"cmd": "SYNC", "t_client": 1234.5})
     send({"cmd": "SET_BELT", "speed_mm_s": 2400})
@@ -106,6 +114,10 @@ def main():
     for e in events:
         by.setdefault(e.get("event"), []).append(e)
     status = by.get("STATUS", [{}])[-1]
+    auth = by.get("AUTH")
+    if auth and not auth[-1].get("ok"):
+        print("RESULT: FAIL (the controller rejected the token)")
+        sys.exit(1)
     print("os:", status.get("os"))
     print("caps:", status.get("caps"), "hw:", status.get("hw"))
     print("vision:", status.get("vision"))

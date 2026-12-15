@@ -12,9 +12,14 @@ Builds on the idea of the QNX sample https://gitlab.com/qnx/hypervisor/tools-for
   * one scheduling track per CPU: which thread ran when (all processes, named),
   * one state track per thread of OUR process (qnx_sorter_rt): RUNNING / READY / RECEIVE / ...,
   * instant markers for our kernel timers firing and the pulses our threads receive,
-  * a summary of OUR actuator thread: READY->RUNNING scheduling latency and how often it
-    preempted our own stress workers.
+  * a summary of OUR actuator thread: READY->RUNNING scheduling latency and how often the CPU it
+    started on had last been running one of our own stress workers.
 Only our own process is analysed in detail; this measures our software, not QNX itself.
+
+If the trace contains more than one process matching --process (for example a second controller
+that was started with another binary name), each one is summarised separately under
+"per_process" and a "warning" is added. The top-level actuator fields then describe the process
+with the most actuator wakeups ("primary_pid"), never a mix of several controllers.
 """
 
 import argparse
@@ -96,13 +101,16 @@ def convert(path, proc_filter, actuator_name):
 
     ours = {pid for pid, name in proc_names.items() if proc_filter in name}
 
-    # Older builds did not name their threads: the actuator is our SCHED_FIFO (policy 1) prio-63 thread.
-    if not any(n == actuator_name for (p, _), n in thread_names.items() if p in ours):
+    # Older builds did not name their threads: per process, the actuator is its SCHED_FIFO
+    # (policy 1) prio-63 thread.
+    for pid in sorted(ours):
+        if any(n == actuator_name for (p, _), n in thread_names.items() if p == pid):
+            continue
         for e in events:
             kv = e["kv"]
-            if e["cls"] == "THREAD" and to_int(kv.get("pid")) in ours and \
+            if e["cls"] == "THREAD" and to_int(kv.get("pid")) == pid and \
                     to_int(kv.get("priority")) == 63 and to_int(kv.get("policy")) == 1:
-                thread_names[(to_int(kv["pid"]), to_int(kv["tid"]))] = actuator_name
+                thread_names[(pid, to_int(kv["tid"]))] = actuator_name
                 break
 
     def label(pid, tid):
@@ -125,7 +133,7 @@ def convert(path, proc_filter, actuator_name):
     # 1) CPU scheduling slices: a THRUNNING on a CPU starts a slice that lasts until the next one.
     running = {}  # cpu -> (start_us, pid, tid, prio)
     end_us = us(events[-1]["cyc"])
-    preemptions_of_stress = 0
+    preemptions_of_stress = defaultdict(int)  # pid of the actuator -> count
     last_user = {}  # cpu -> (pid, tid) of the last non-kernel thread that ran there
     for e in events:
         if e["cls"] != "THREAD" or e["ev"] != "THRUNNING":
@@ -139,15 +147,18 @@ def convert(path, proc_filter, actuator_name):
             out.append({"ph": "X", "name": label(ppid, ptid), "cat": "sched", "pid": CPU_TRACKS_PID,
                         "tid": e["cpu"], "ts": ps, "dur": max(0.001, t - ps),
                         "args": {"pid": ppid, "tid": ptid, "prio": pprio}})
-        # The timer pulse is delivered by a kernel thread (pid 1: clock_cpu_N, interrupt / resmgr
-        # threads) that runs between the preempted thread and our actuator, so compare with the last
-        # user thread that ran on this CPU.
+        # The timer pulse is delivered by a kernel thread (pid 1: clock_cpu_N) that runs between the
+        # preempted thread and our actuator, so compare with the last user thread that ran on this
+        # CPU. If the CPU went idle in between (pid 1 idle_cpu_N), nothing was preempted. Only a
+        # stress worker of the SAME process counts.
         lu = last_user.get(e["cpu"])
-        if pid in ours and thread_names.get((pid, tid)) == actuator_name and lu and lu[0] in ours \
+        if pid in ours and thread_names.get((pid, tid)) == actuator_name and lu and lu[0] == pid \
                 and (thread_names.get(lu) or "").startswith("stress_"):
-            preemptions_of_stress += 1
+            preemptions_of_stress[pid] += 1
         if pid != 1:
             last_user[e["cpu"]] = (pid, tid)
+        elif (thread_names.get((pid, tid)) or "").startswith("idle"):
+            last_user[e["cpu"]] = None
         running[e["cpu"]] = (t, pid, tid, prio)
     for cpu, (ps, ppid, ptid, pprio) in running.items():
         out.append({"ph": "X", "name": label(ppid, ptid), "cat": "sched", "pid": CPU_TRACKS_PID, "tid": cpu,
@@ -156,7 +167,7 @@ def convert(path, proc_filter, actuator_name):
     # 2) Per-thread state tracks for our process + actuator latency.
     state = {}  # (pid, tid) -> (start_us, state, prio, cpu)
     ready_since = {}
-    lat_ready_to_run = []
+    lat_by_pid = defaultdict(list)
     named_tids = set()
     for e in events:
         kv = e["kv"]
@@ -182,7 +193,7 @@ def convert(path, proc_filter, actuator_name):
                 if st == "READY":
                     ready_since[key] = t
                 elif st == "RUNNING" and key in ready_since:
-                    lat_ready_to_run.append(t - ready_since.pop(key))
+                    lat_by_pid[pid].append(t - ready_since.pop(key))
         elif e["cls"] == "SYSTEM" and e["ev"] == "TIMER":
             out.append({"ph": "i", "s": "t", "name": "kernel timer fired", "cat": "timer", "pid": pid,
                         "tid": tid if tid >= 0 else 0, "ts": t, "args": dict(kv)})
@@ -193,7 +204,24 @@ def convert(path, proc_filter, actuator_name):
         out.append({"ph": "X", "name": pst, "cat": "thread_state", "pid": pid, "tid": tid, "ts": ps,
                     "dur": max(0.001, end_us - ps), "args": {"prio": pprio}})
 
-    lat = sorted(lat_ready_to_run)
+    def proc_summary(pid):
+        lat = sorted(lat_by_pid.get(pid, []))
+        return {
+            "name": proc_names[pid],
+            "actuator_wakeups": len(lat),
+            "actuator_ready_to_running_us": None if not lat else {
+                "min": round(lat[0], 3),
+                "median": round(statistics.median(lat), 3),
+                "p99": round(pct(lat, 99), 3),
+                "max": round(lat[-1], 3),
+            },
+            "actuator_preempted_our_stress_threads": preemptions_of_stress.get(pid, 0),
+        }
+
+    per_process = {str(p): proc_summary(p) for p in sorted(ours)}
+    primary = max(sorted(ours), key=lambda p: len(lat_by_pid.get(p, [])), default=None)
+    prim = per_process[str(primary)] if primary is not None else {
+        "actuator_wakeups": 0, "actuator_ready_to_running_us": None, "actuator_preempted_our_stress_threads": 0}
     summary = {
         "trace": path,
         "duration_ms": round(end_us / 1000.0, 3),
@@ -203,17 +231,20 @@ def convert(path, proc_filter, actuator_name):
         "our_processes": {str(p): proc_names[p] for p in sorted(ours)},
         "our_threads": sorted({thread_names.get(k, str(k[1])) for k in named_tids}),
         "actuator_thread": actuator_name,
-        "actuator_wakeups": len(lat),
-        "actuator_ready_to_running_us": None if not lat else {
-            "min": round(lat[0], 3),
-            "median": round(statistics.median(lat), 3),
-            "p99": round(pct(lat, 99), 3),
-            "max": round(lat[-1], 3),
-        },
-        "actuator_preempted_our_stress_threads": preemptions_of_stress,
+        "primary_pid": primary,
+        "actuator_wakeups": prim["actuator_wakeups"],
+        "actuator_ready_to_running_us": prim["actuator_ready_to_running_us"],
+        "actuator_preempted_our_stress_threads": prim["actuator_preempted_our_stress_threads"],
+        "per_process": per_process,
     }
     if not ours:
         summary["warning"] = f"no process whose name contains '{proc_filter}' in this trace"
+    elif len(ours) > 1:
+        summary["warning"] = (
+            f"{len(ours)} processes match '{proc_filter}' ({', '.join(f'{p}={proc_names[p]}' for p in sorted(ours))}): "
+            f"the top-level actuator numbers describe pid {primary} only; see per_process. "
+            "Stop the other controller before capturing.")
+        print("WARNING: " + summary["warning"], file=sys.stderr)
     return {"traceEvents": out, "displayTimeUnit": "ns", "otherData": summary}, summary
 
 

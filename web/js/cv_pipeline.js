@@ -446,7 +446,7 @@ export class CVPipeline {
       this.tracks = this.tracks.filter((t) => t.matched);
     }
 
-    // 6. Upscale filtered 256x160 buffer onto 512x320 output monitor & draw industrial AR HUD
+    // 6. Upscale filtered 160x100 buffer onto 512x320 output monitor & draw industrial AR HUD
     this.workCtx.putImageData(this.filteredImg, 0, 0);
     const outW = this.outCanvas.width;
     const outH = this.outCanvas.height;

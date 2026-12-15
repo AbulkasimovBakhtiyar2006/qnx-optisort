@@ -1,30 +1,31 @@
-# QNX SDP 8.0 Security Policy (secpolcompile) — QNX-OptiSort XR
-# Isolates high-priority actuator control (optisort_rt_t) following least privilege.
+# QNX SDP 8.0 security policy for QNX-OptiSort XR (compile with secpolcompile).
+#
+# STATUS: this file compiles with the SDP's secpolcompile (scripts/check_qnx_image.sh). It has
+# NEVER been pushed to a running target or booted in QEMU, and the rest of the system (slogger2,
+# io-sock, sshd, the rpi-gpio resource manager ...) has no types here. Pushing it as the only policy
+# on a real image would leave those processes unconstrained or broken. Treat it as a starting
+# point for secpolgenerate / mkqnximage --secpol, not as a tested hardening.
+#
+# Syntax follows the SDP's Security Developer's Guide ("Security policy language"): there is no
+# allow_open and no port-binding ability; opening /dev/gpio/msg is controlled by the file
+# permissions and the type of the server's channel, not by a rule on the client's path.
 
 type optisort_rt_t;
 type telemetry_viewer_t;
+# Type the rpi-gpio resource manager would run as on a Raspberry Pi image (name is ours; adjust).
+type rpi_gpio_t;
 
-# Allow real-time actuator controller to elevate thread priority to SCHED_FIFO 63,
-# bind TCP port 9100 for vision-frame events, create high-resolution kernel timers,
-# and write structured diagnostics to slogger2.
+# The controller raises its actuator thread to SCHED_FIFO 63 (pthread_setschedparam, priority:63
+# is the highest priority the process may request) and runs as non-root.
 allow optisort_rt_t self:ability {
+    nonroot
     priority:63
-    clockset
-    prot_exec
-    net_bindport:9100
 };
 
-allow_attach optisort_rt_t /dev/slog2;
-allow_link   optisort_rt_t /dev/socket;
+# Connect to the GPIO resource manager's channel (MsgSend to /dev/gpio/msg, hw_io.c).
+allow optisort_rt_t rpi_gpio_t:channel connect;
 
-# Raspberry Pi I/O through the QNX resource managers (hw_io.c): GPIO valves / servo / sensors
-# via the rpi-gpio resmgr, SoC temperature via rpi-thermal. Sensor Framework camera (camera_qnx.c).
-allow_open   optisort_rt_t /dev/gpio/msg:rw;
-allow_open   optisort_rt_t /dev/thermal:r;
-allow_attach optisort_rt_t /dev/camera;
-
-# Telemetry viewer can read slog2 buffers but cannot alter SCHED_FIFO priorities or fire nozzles
+# The telemetry viewer is an unprivileged type with no extra abilities.
 allow telemetry_viewer_t self:ability {
     nonroot
 };
-allow_open telemetry_viewer_t /dev/slog2:r;

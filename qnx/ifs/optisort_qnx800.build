@@ -1,61 +1,90 @@
 ###########################################################################
-# QNX SDP 8.0 System Image Buildfile (mkifs) — QNX-OptiSort XR
-# Target: QEMU virt aarch64le (procnto-smp-instr + slogger2 + secpol)
+# QNX SDP 8.0 image filesystem buildfile (mkifs) - QNX-OptiSort XR
+#
+# STATUS: UNTESTED TEMPLATE. scripts/check_qnx_image.sh checks that this file is accepted by the
+# SDP's mkifs; the resulting image has never been booted. The images we actually boot come from
+# mkqnximage (scripts/provision_qnx8_docker.sh), not from this file. It is a minimal, console-only
+# starting point (no sshd, no disk, no mkqnximage startup scripts) modelled on the ifs.build that
+# mkqnximage generates for the aarch64le QEMU virt machine.
+#
+# Environment (set by scripts/check_qnx_image.sh):
+#   OPTISORT_ROOT  repository root (for the controller binary)
+#   OPTISORT_OUT   directory holding optisort.secpolbin from secpolcompile
 ###########################################################################
 
-[image=0x40200000]
-[virtual=aarch64le,elf +compress] .bootstrap = {
-    startup-qemu-virt -v
-    PATH=/proc/boot:/bin:/usr/bin:/sbin:/usr/sbin
-    LD_LIBRARY_PATH=/proc/boot:/lib:/usr/lib:/lib/dll
-    procnto-smp-instr -v
+[search=${QNX_TARGET}/aarch64le:${QNX_TARGET}/aarch64le/boot/sys:${QNX_TARGET}:.]
+
+[+dupignore]
+
+[uid=0 gid=0 dperms=0555 perms=0555]
+
+[image=0x40080000]
+[virtual=aarch64le,raw] boot = {
+    startup-qemu-virt
+    PATH=/proc/boot
+    LD_LIBRARY_PATH=/proc/boot
+    [+keeplinked uid=0 gid=0 perms=0700] LDQNX=/proc/boot/ldqnx-64.so.2 procnto-smp-instr -mr -d 0777 -u 0777
 }
 
-[+script] .script = {
-    procmgr_symlink ../../proc/boot/libc.so.6 /usr/lib/ldqnx-64.so.2
+[+script] startup-script = {
+    display_msg "QNX OS 8.0 - OptiSort XR controller node (template image)"
 
-    display_msg "======================================================"
-    display_msg " QNX OS 8.0 — OptiSort XR Deterministic Actuator Node"
-    display_msg "======================================================"
+    # Logger first, then the policy, then everything else (QNX: start resource managers after
+    # secpolpush). The policy file must be /proc/boot/secpol.bin.
+    slogger2 -U 21:21
+    waitfor /dev/slog
+    secpolpush
 
-    # 1. Start QNX 8.0 System Logger (slogger2) for structured pulse telemetry
-    slogger2 -s 2048k &
-    waitfor /dev/slog2 5
+    # Serial console on the QEMU virt PL011.
+    devc-serpl011 -e -F 0x9000000,33
+    waitfor /dev/ser1
 
-    # 2. Load compiled security policy before starting network services
-    on -T secpol_loader /proc/boot/secpolpush /proc/boot/optisort.secpolbin
+    # Network (virtio-net on QEMU virt) so the bridge can reach :9100.
+    io-sock -m phy -m pci -m usb -m fdt -d vtnet_mmio
+    waitfor /dev/socket
+    ifconfig vtnet0 up
+    dhcpcd -b vtnet0
 
-    # 3. Bring up io-pkt / io-sock networking stack for Vision Camera feed (:9100)
-    io-sock -m phy -m pci -d virtio_net &
-    waitfor /dev/socket 5
-    ifconfig vtnet0 dhcp
+    # The controller runs with the OptiSort type; priority 63 comes from the policy.
+    on -T optisort_rt_t -p 63f qnx_sorter_rt --port 9100 &
 
-    # 4. Launch QNX-OptiSort Real-Time Controller (SCHED_FIFO Prio 63 + SIGEV_PULSE)
-    display_msg "Starting qnx_sorter_rt on TCP :9100..."
-    on -T optisort_rt_t -p 63f /data/home/root/qnx_sorter_rt --port 9100 &
-
-    # Interactive console shell
-    [+session] /bin/ksh &
+    [+session] ksh &
 }
 
 [type=link] /bin/sh=/proc/boot/ksh
 [type=link] /tmp=/dev/shmem
 
-# Shared libraries (QNX SDP 8.0)
-libc.so
-libm.so
-libsocket.so
-libslog2.so
-libsecpol.so
+# Compiled security policy (secpolcompile output); secpolpush reads /proc/boot/secpol.bin.
+[perms=0444] secpol.bin=${OPTISORT_OUT}/optisort.secpolbin
 
-# Core utilities & QNX-OptiSort binary
-[data=c]
-ksh
-slogger2
-slog2info
-pidin
-uname
-on
-ifconfig
-tracelogger
-/data/home/root/qnx_sorter_rt = build/qnx_sorter_rt_aarch64le
+# Controller binary built by scripts/build_qnx.sh
+qnx_sorter_rt=${OPTISORT_ROOT}/build/qnx_sorter_rt_aarch64le
+
+# Services and utilities
+bin/slogger2
+bin/secpolpush
+bin/on
+[type=link] waitfor=on
+bin/ksh
+bin/pidin
+bin/slog2info
+sbin/devc-serpl011
+sbin/io-sock
+sbin/ifconfig
+sbin/dhcpcd
+usr/sbin/tracelogger
+
+# Shared libraries
+[-autolink]
+lib/libc.so.6
+usr/lib/ldqnx-64.so.2
+lib/libgcc_s.so.1
+lib/libm.so.3
+lib/libslog2.so.1
+[type=link] libslog2.so=libslog2.so.1
+lib/libsocket.so.4
+[type=link] libsocket.so=libsocket.so.4
+lib/libsecpol.so.1
+lib/libjson.so.1
+lib/libslog2shim.so.1
+lib/libfsnotify.so.1
