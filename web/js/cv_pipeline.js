@@ -460,7 +460,7 @@ export class CVPipeline {
     if (!liveCameraMode) {
       const gx = Math.round(this.triggerGatePx * scaleX) + 0.5;
       this.outCtx.save();
-      this.outCtx.strokeStyle = "rgba(255, 102, 26, 0.92)";
+      this.outCtx.strokeStyle = "rgba(127, 208, 230, 0.95)";
       this.outCtx.lineWidth = 1.5;
       this.outCtx.setLineDash([4, 3]);
       this.outCtx.beginPath();
@@ -469,18 +469,15 @@ export class CVPipeline {
       this.outCtx.stroke();
       this.outCtx.setLineDash([]);
 
-      const gateText = "TRIG GATE // X=-0.61m";
-      this.outCtx.font = "600 9.5px 'JetBrains Mono', monospace";
+      const gateText = "Trigger line";
+      this.outCtx.font = "600 12px Barlow, sans-serif";
       const tw = Math.ceil(this.outCtx.measureText(gateText).width);
       const pillX = Math.min(outW - tw - 14, gx + 5);
-      const pillY = outH - 37;
+      const pillY = outH - 41;
       this.outCtx.fillStyle = "rgba(8, 10, 14, 0.88)";
-      this.outCtx.fillRect(pillX, pillY, tw + 10, 15);
-      this.outCtx.strokeStyle = "rgba(255, 115, 45, 0.45)";
-      this.outCtx.lineWidth = 1;
-      this.outCtx.strokeRect(pillX + 0.5, pillY + 0.5, tw + 9, 14);
-      this.outCtx.fillStyle = "#ffb07a";
-      this.outCtx.fillText(gateText, pillX + 5, outH - 26);
+      this.outCtx.fillRect(pillX, pillY, tw + 10, 18);
+      this.outCtx.fillStyle = "#bfe9f5";
+      this.outCtx.fillText(gateText, pillX + 5, outH - 28);
       this.outCtx.restore();
     }
 
@@ -505,9 +502,9 @@ export class CVPipeline {
       const bw = Math.max(14, (x1 - x0) * scaleX);
       const bh = Math.max(14, (y1 - y0) * scaleY);
 
-      let color = "#2ee59d";
-      if (item.material === "METAL") color = "#66b3ff";
-      else if (item.material === "HAZARD") color = "#ff5500";
+      let color = "#63cf9f";
+      if (item.material === "METAL") color = "#8fc1ee";
+      else if (item.material === "HAZARD") color = "#ffa236";
 
       const arm = Math.min(8, bw * 0.32, bh * 0.32);
       this.outCtx.strokeStyle = color;
@@ -543,22 +540,23 @@ export class CVPipeline {
       this.outCtx.stroke();
 
       // Compact technical tag
-      const label = `${item.material} ${(item.confidence * 100).toFixed(0)}%`;
-      this.outCtx.font = "600 10px 'JetBrains Mono', monospace";
+      const name = { METAL: "Metal", PLASTIC: "Plastic", HAZARD: "Li-ion" }[item.material] || item.material;
+      const label = `${name} ${(item.confidence * 100).toFixed(0)}%`;
+      this.outCtx.font = "600 13px Barlow, sans-serif";
       const labelW = Math.ceil(this.outCtx.measureText(label).width);
       this.outCtx.fillStyle = "rgba(8, 10, 14, 0.9)";
-      this.outCtx.fillRect(bx, Math.max(0, by - 15), labelW + 8, 14);
+      this.outCtx.fillRect(bx, Math.max(0, by - 18), labelW + 8, 17);
       this.outCtx.fillStyle = color;
-      this.outCtx.fillText(label, bx + 4, Math.max(10, by - 4));
+      this.outCtx.fillText(label, bx + 4, Math.max(13, by - 5));
     }
 
     // Bottom technical status bar
     this.outCtx.fillStyle = "rgba(7, 9, 12, 0.9)";
     this.outCtx.fillRect(0, outH - 18, outW, 18);
     this.outCtx.fillStyle = "#cbd5e1";
-    this.outCtx.font = "500 9.5px 'JetBrains Mono', monospace";
+    this.outCtx.font = "500 12px Barlow, sans-serif";
     this.outCtx.fillText(
-      `MODE:${this.activeFilter}  NOISE:${this.noisePercent}%  TARGETS:${displayItems.length}`,
+      `${displayItems.length} ${displayItems.length === 1 ? "object" : "objects"} in view`,
       8,
       outH - 6
     );

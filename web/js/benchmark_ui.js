@@ -9,6 +9,7 @@
 import { CVPipeline } from "./cv_pipeline.js";
 import { FactoryXR } from "./factory_xr.js";
 import { DeadlineCharts } from "./deadline_charts.js";
+import { wasteIcon } from "./icons.js";
 
 const cvOutCanvas = document.getElementById("cv-output-canvas");
 const rawWorkCanvas = document.getElementById("overhead-raw-canvas");
@@ -111,7 +112,7 @@ async function postCmd(payload) {
 
 async function setStressThreads(threads) {
   state.stressThreads = Number(threads) || 0;
-  document.getElementById("val-stress").textContent = `${state.stressThreads} Threads`;
+  document.getElementById("val-stress").textContent = `${state.stressThreads} ${state.stressThreads === 1 ? "thread" : "threads"}`;
   await postCmd({ action: "SET_STRESS", threads: state.stressThreads });
 }
 
@@ -119,28 +120,56 @@ function selectFilter(filterName) {
   cv.setFilter(filterName);
   document.querySelectorAll(".filter-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.filter === filterName);
+    b.setAttribute("aria-pressed", String(b.dataset.filter === filterName));
   });
 }
 
 function setEmptyLogPlaceholder(boxId) {
   const box = document.getElementById(boxId);
   if (!box) return;
-  box.innerHTML = '<div class="log-empty">Waiting for conveyor triggers...</div>';
+  const div = document.createElement("div");
+  div.className = "log-empty";
+  div.textContent = boxId === "pulse-log" ? "No valve has opened yet." : "No object has reached the camera yet.";
+  box.replaceChildren(div);
 }
 
-function appendLog(boxId, htmlLine) {
+function prependLog(boxId, el) {
   const box = document.getElementById(boxId);
   if (!box) return;
   const emptyEl = box.querySelector(".log-empty");
   if (emptyEl) emptyEl.remove();
+  box.prepend(el);
+  while (box.childElementCount > 40) box.removeChild(box.lastElementChild);
+}
 
-  const div = document.createElement("div");
-  div.className = "log-entry";
-  div.innerHTML = htmlLine;
-  box.prepend(div);
-  while (box.childElementCount > 40) {
-    box.removeChild(box.lastElementChild);
+const MATERIAL_NAMES = { METAL: "Metal", PLASTIC: "Plastic", HAZARD: "Li-ion" };
+
+/** One log line under the Result / Item / Material / Chute / Time header. */
+function appendLogRow(boxId, { first, item, material, chute, time, cls = "", title = "" }) {
+  const row = document.createElement("div");
+  row.className = `log-row ${cls}`;
+  row.title = title;
+  for (const [i, text] of [first, item, MATERIAL_NAMES[material] || material, chute, time].entries()) {
+    const cell = document.createElement("span");
+    if (i === 2) {
+      cell.className = `material material-${String(material).toLowerCase().replace(/[^a-z]/g, "")}`;
+      cell.append(wasteIcon(material));
+    }
+    cell.append(text);
+    row.append(cell);
   }
+  prependLog(boxId, row);
+}
+
+function appendLogMessage(boxId, text, cls = "") {
+  const div = document.createElement("div");
+  div.className = `log-message ${cls}`;
+  div.textContent = text;
+  prependLog(boxId, div);
+}
+
+function fmtLateness(us) {
+  return us >= 1000 ? `${(us / 1000).toFixed(us < 1e5 ? 2 : 0)} ms` : `${us.toFixed(0)} \u00B5s`;
 }
 
 function updateBadges(snap) {
@@ -151,20 +180,20 @@ function updateBadges(snap) {
   const bQnx = document.getElementById("badge-qnx8");
   const tQnx = document.getElementById("badge-qnx8-text");
   if (state.qnxConnected) {
-    bQnx.className = "status-pill online";
+    bQnx.className = "status online";
     tQnx.textContent = "QNX 8.0 :9100 Live";
   } else {
-    bQnx.className = "status-pill warn";
+    bQnx.className = "status warn";
     tQnx.textContent = "QNX 8.0 :9100 Standby";
   }
 
   const bPosix = document.getElementById("badge-posix");
   const tPosix = document.getElementById("badge-posix-text");
   if (state.posixConnected) {
-    bPosix.className = "status-pill online";
+    bPosix.className = "status online";
     tPosix.textContent = "Host dev build :9101";
   } else {
-    bPosix.className = "status-pill";
+    bPosix.className = "status";
     tPosix.textContent = "Host dev build: off";
   }
 
@@ -174,21 +203,12 @@ function updateBadges(snap) {
     : state.posixConnected
     ? "Host dev build (not QNX): UI preview only, not timed"
     : "Waiting for the QNX 8.0 target on :9100";
-  const pill = document.getElementById("target-pill");
-  if (pill) {
-    pill.textContent = state.qnxConnected
-      ? "Controller: QNX 8.0 target (QEMU :9100)"
-      : state.posixConnected
-      ? "Controller: host dev build (not timed)"
-      : "Controller: waiting for QNX 8.0 target";
-    pill.classList.toggle("active-qnx", state.qnxConnected);
-  }
   document.getElementById("offline-card").classList.toggle("hidden", state.qnxConnected);
   document.getElementById("hero-metric").classList.toggle("offline", !state.qnxConnected);
-  document.querySelector(".kpi-missed").classList.toggle("dev-mode", !state.qnxConnected);
+  document.querySelector(".chute-missed").classList.toggle("dev-mode", !state.qnxConnected);
   document.getElementById("label-missed").textContent = state.qnxConnected
     ? "Reject bin"
-    : "Reject bin (dev build)";
+    : "Reject (dev)";
 
   state.activeBanner = activeOs;
   document.getElementById("active-os-banner").textContent = activeOs;
@@ -219,115 +239,89 @@ function syncChuteCountersUI() {
 }
 
 function updateBenchmarkStatsUI() {
-  const fmt = (us) => (us >= 1000 ? `${(us / 1000).toFixed(2)}ms` : `${us.toFixed(0)}\u03BCs`);
   const q = state.bench.QNX8;
-  document.getElementById("stat-qnx-window").textContent =
-    `\u00B1${factory.getDeadlineWindowMs().toFixed(1)} ms`;
+  const windowMs = factory.getDeadlineWindowMs();
+  document.getElementById("stat-qnx-window").textContent = `\u00B1${windowMs.toFixed(1)} ms`;
+
+  const verdict = document.getElementById("stat-qnx-ontime");
+  const median = document.getElementById("stat-qnx-median");
+  const worst = document.getElementById("stat-qnx-max");
   if (q.total === 0) {
-    document.getElementById("stat-qnx-ontime").textContent = "\u2013";
-    document.getElementById("stat-qnx-max").textContent = "\u2013";
+    verdict.textContent = median.textContent = worst.textContent = "\u2013";
   } else {
-    document.getElementById("stat-qnx-ontime").textContent = `${q.hits} / ${q.total}`;
-    document.getElementById("stat-qnx-max").textContent = fmt(q.maxUs);
+    const of = document.createElement("span");
+    of.className = "of";
+    of.textContent = ` of ${q.total}`;
+    verdict.replaceChildren(String(q.hits), of);
+    const sorted = [...q.samples].sort((a, b) => a - b);
+    median.textContent = fmtLateness(sorted[Math.floor((sorted.length - 1) / 2)]);
+    worst.textContent = fmtLateness(q.maxUs);
   }
+  worst.classList.toggle("late", q.hits < q.total);
 
   syncChuteCountersUI();
 }
 
+// Hang each chute count under its hopper in the 3D view. When the view is narrow or orbited so
+// far that the counts would collide or leave the stage, show them as a plain row instead.
+const chutesEl = document.getElementById("chutes");
+const chuteEls = [...chutesEl.querySelectorAll(".chute")];
+for (const [i, name] of ["metal", "plastic", "hazard", "reject"].entries()) chuteEls[i].prepend(wasteIcon(name));
+const CHUTE_LABEL_W = 88;
+const CHUTE_LABEL_H = 62;
+function placeChuteCounts() {
+  const view = factory.container;
+  const w = view.clientWidth;
+  const h = view.clientHeight;
+  const pts = chuteEls.map((el) => factory.hopperAnchor(Number(el.dataset.chute), w, h));
+  const xs = pts.map((p) => p.x).sort((a, b) => a - b);
+  const fits =
+    w >= 640 &&
+    !factory.renderer.xr.isPresenting &&
+    pts.every((p) => p.x > CHUTE_LABEL_W / 2 && p.x < w - CHUTE_LABEL_W / 2 && p.y > 60 && p.y < h - CHUTE_LABEL_H) &&
+    xs.every((x, i) => i === 0 || x - xs[i - 1] >= CHUTE_LABEL_W + 4);
+  chutesEl.classList.toggle("anchored", fits);
+  chuteEls.forEach((el, i) => {
+    el.style.transform = fits
+      ? `translate(${(view.offsetLeft + pts[i].x - CHUTE_LABEL_W / 2).toFixed(1)}px, ${(view.offsetTop + pts[i].y + 8).toFixed(1)}px)`
+      : "";
+  });
+}
+
 function drawJitterOscilloscope() {
   if (deadlineCharts) deadlineCharts.setDeadlineMs(factory.getDeadlineWindowMs());
-  const W = scopeCanvas.width;
-  const H = scopeCanvas.height;
-  const plotW = W - 44; // Dedicated 44px right Y-axis label gutter
-
-  scopeCtx.fillStyle = "#06080b";
-  scopeCtx.fillRect(0, 0, W, H);
-
-  scopeCtx.strokeStyle = "rgba(46, 54, 68, 0.45)";
-  scopeCtx.lineWidth = 1;
-  for (let y = 22; y < H - 18; y += 32) {
-    scopeCtx.beginPath();
-    scopeCtx.moveTo(0, y + 0.5);
-    scopeCtx.lineTo(plotW, y + 0.5);
-    scopeCtx.stroke();
-  }
-
-  // Subtle vertical axis divider separating plot area from right Y-axis labels
-  scopeCtx.strokeStyle = "rgba(46, 54, 68, 0.35)";
-  scopeCtx.beginPath();
-  scopeCtx.moveTo(plotW + 0.5, 8);
-  scopeCtx.lineTo(plotW + 0.5, H - 20);
-  scopeCtx.stroke();
-
-  const mapY = (us) => {
-    const clamped = Math.max(10, Math.min(55000, us));
-    const norm = (Math.log10(clamped) - 1.0) / (Math.log10(55000) - 1.0);
-    return H - 22 - norm * (H - 38);
-  };
-
-  const deadlineUs = factory.getDeadlineWindowMs() * 1000.0;
-  const dy = Math.round(mapY(deadlineUs)) + 0.5;
-  scopeCtx.save();
-  scopeCtx.strokeStyle = "#ff3344";
-  scopeCtx.lineWidth = 1.4;
-  scopeCtx.setLineDash([5, 4]);
-  scopeCtx.beginPath();
-  scopeCtx.moveTo(0, dy);
-  scopeCtx.lineTo(plotW, dy);
-  scopeCtx.stroke();
-  scopeCtx.setLineDash([]);
-
-  const dlText = `VALVE DEADLINE \u00B1${(deadlineUs / 1000).toFixed(1)}ms`;
-  scopeCtx.font = "600 9.5px 'JetBrains Mono', monospace";
-  const dlW = Math.ceil(scopeCtx.measureText(dlText).width);
-  const dlPillY = Math.max(4, dy - 17);
-  scopeCtx.fillStyle = "rgba(6, 8, 11, 0.9)";
-  scopeCtx.fillRect(6, dlPillY, dlW + 10, 14);
-  scopeCtx.strokeStyle = "rgba(255, 51, 68, 0.4)";
-  scopeCtx.lineWidth = 1;
-  scopeCtx.strokeRect(6.5, dlPillY + 0.5, dlW + 9, 13);
-  scopeCtx.fillStyle = "#ff8590";
-  scopeCtx.fillText(dlText, 11, dlPillY + 10.5);
-  scopeCtx.restore();
-
-  // Right gutter Y-axis reference labels (never crossed by grid or dashed deadline line)
-  scopeCtx.fillStyle = "#94a3b8";
-  scopeCtx.font = "500 11px 'JetBrains Mono', monospace";
-  for (const ref of [50, 500, 5000, 25000]) {
-    const ry = mapY(ref);
-    const lbl = ref >= 1000 ? `${ref / 1000}ms` : `${ref}\u03BCs`;
-    scopeCtx.fillText(lbl, plotW + 6, ry + 3);
-  }
-
+  // Same chart as the page, painted on a canvas for the headset wall (and for the page itself if
+  // ECharts could not load).
+  const W = 1072;
+  const H = 396;
+  const left = 92;
+  const right = W - 8;
+  const top = 12;
+  const bottom = H - 12;
+  const windowMs = factory.getDeadlineWindowMs();
   const pts = state.scopeTrace;
-  if (pts.length > 0) {
-    const maxPts = 58;
-    const stepX = (plotW - 18) / maxPts;
+  const worst = pts.reduce((m, p) => Math.max(m, p.absJitterUs / 1000), 0);
+  const maxMs = Math.ceil(Math.min(Math.max(windowMs * 1.25, worst * 1.08), windowMs * 3) / 2) * 2;
+  const y = (ms) => bottom - (Math.min(ms, maxMs) / maxMs) * (bottom - top);
 
-    for (let i = 0; i < pts.length; i++) {
-      const x = 10 + i * stepX;
-      const y = mapY(pts[i].absJitterUs);
-      const isQnx = pts[i].mode === "QNX8";
+  scopeCtx.fillStyle = "#f5f8f8";
+  scopeCtx.fillRect(0, 0, W, H);
+  scopeCtx.font = "500 40px Barlow, sans-serif";
+  scopeCtx.textAlign = "right";
+  scopeCtx.textBaseline = "middle";
 
-      if (i > 0) {
-        scopeCtx.strokeStyle = isQnx ? "#2ee59d" : "#f5a623";
-        scopeCtx.lineWidth = 1.9;
-        scopeCtx.beginPath();
-        scopeCtx.moveTo(10 + (i - 1) * stepX, mapY(pts[i - 1].absJitterUs));
-        scopeCtx.lineTo(x, y);
-        scopeCtx.stroke();
-      }
-
-      scopeCtx.fillStyle = pts[i].hit ? (isQnx ? "#2ee59d" : "#f5a623") : "#ff3344";
-      scopeCtx.fillRect(x - 2, y - 2, 4, 4);
-    }
-  }
-
-  scopeCtx.font = "500 11px 'JetBrains Mono', monospace";
-  scopeCtx.fillStyle = "#2ee59d";
-  scopeCtx.fillRect(10, H - 11, 8, 3);
-  scopeCtx.fillStyle = "#94a3b8";
-  scopeCtx.fillText("OUR ACTUATOR THREAD ON QNX 8.0 (SCHED_FIFO + PULSE)", 22, H - 7);
+  const slot = (right - left) / 58;
+  pts.forEach((p, i) => {
+    scopeCtx.fillStyle = p.hit ? "#7d929b" : "#c3161c";
+    const yy = y(p.absJitterUs / 1000);
+    scopeCtx.fillRect(left + i * slot + 2, yy, slot - 4, bottom - yy);
+  });
+  scopeCtx.fillStyle = "#9fb0b6";
+  scopeCtx.fillRect(left, bottom, right - left, 2);
+  scopeCtx.fillStyle = "#14252c";
+  scopeCtx.fillRect(left, y(windowMs) - 2, right - left, 4);
+  scopeCtx.font = "600 40px Barlow, sans-serif";
+  scopeCtx.fillText(windowMs.toFixed(1), left - 12, y(windowMs));
 }
 
 function connectEventStream() {
@@ -347,9 +341,9 @@ function connectEventStream() {
       } else if (msg.event === "TELEMETRY") {
         if (isPrimaryTarget(msg.target)) renderIo(msg);
       } else if (msg.event === "SENSOR_TRIGGER") {
-        appendLog(
+        appendLogMessage(
           "pulse-log",
-          `<span class="log-qnx">PIR/beam edge</span> ${msg.material || "no object seen"}${msg.scheduled ? ` &rarr; C0${msg.nozzle}` : ""}`
+          `Presence sensor: ${MATERIAL_NAMES[msg.material] || msg.material || "no object seen"}${msg.scheduled ? `, chute ${msg.nozzle}` : ""}`
         );
       } else if (msg.event === "TRACE_STATUS") {
         renderTrace(msg);
@@ -367,11 +361,14 @@ function connectEventStream() {
 
         if (!isQnx) {
           // Host dev build: keep the conveyor moving, but never time or compare it.
-          const where = outcome.hit ? `chute 0${msg.nozzle}` : "reject bin";
-          appendLog(
-            "pulse-log",
-            `<span class="log-dev">dev build &middot; #${msg.item_id} ${msg.material} &rarr; ${where} (not timed)</span>`
-          );
+          appendLogRow("pulse-log", {
+            first: "Dev build",
+            item: `#${msg.item_id}`,
+            material: msg.material,
+            chute: outcome.hit ? String(msg.nozzle) : "reject",
+            time: "not timed",
+            cls: "is-untimed",
+          });
           syncChuteCountersUI();
           return;
         }
@@ -408,18 +405,20 @@ function connectEventStream() {
         }
         if (state.scopeTrace.length > 58) state.scopeTrace.shift();
 
-        const jText = absJ >= 1000 ? `${(absJ / 1000).toFixed(2)}ms` : `${absJ.toFixed(0)}\u03BCs`;
-        const tag = onTime
-          ? `<span class="log-hit">\u2713 ON TIME C0${msg.nozzle}</span>`
-          : `<span class="log-miss">\u2717 LATE C0${msg.nozzle}</span>`;
-
-        const lateTag = lateDecision ? ` &middot; <span class="log-miss">decision late (target already past)</span>` : "";
-        const origin = msg.origin === "QNX_VISION" ? " &middot; QNX vision" : msg.origin === "GPIO_SENSOR" ? " &middot; PIR gate" : "";
-        const gpio = msg.gpio ? ` &middot; GPIO ${Number(msg.gpio_us).toFixed(0)}\u03BCs` : "";
-        appendLog(
-          "pulse-log",
-          `${tag} QNX #${msg.item_id} ${msg.material} &middot; ${jText}${lateTag}${origin}${gpio}`
-        );
+        const origin =
+          msg.origin === "QNX_VISION" ? "QNX vision" : msg.origin === "GPIO_SENSOR" ? "the presence sensor" : "the browser";
+        appendLogRow("pulse-log", {
+          first: onTime ? "On time" : lateDecision ? "Decided late" : "Late",
+          item: `#${msg.item_id}`,
+          material: msg.material,
+          chute: String(msg.nozzle),
+          time: fmtLateness(absJ),
+          cls: onTime ? "" : "is-late",
+          title:
+            `Decided by ${origin}.` +
+            (lateDecision ? " The decision arrived after the valve should have opened." : "") +
+            (msg.gpio ? ` GPIO call took ${Number(msg.gpio_us).toFixed(0)} \u00B5s.` : ""),
+        });
 
         updateBenchmarkStatsUI();
         drawJitterOscilloscope();
@@ -452,7 +451,7 @@ async function toggleLiveCamera() {
     }
     btn.classList.remove("active");
     btn.textContent = "Webcam: Off";
-    pill.textContent = "160\u00D7100 RGBA \u00B7 Isolated";
+    pill.textContent = "Overhead camera, pixels only";
     return;
   }
 
@@ -471,7 +470,7 @@ async function toggleLiveCamera() {
     state.liveWebcamMode = true;
     btn.classList.add("active");
     btn.textContent = "Webcam: Live";
-    pill.textContent = "Webcam \u00B7 Pixel Classifier";
+    pill.textContent = "Webcam, classified from pixels";
   } catch (err) {
     alert("Camera error: " + err.message);
   }
@@ -507,8 +506,7 @@ document.getElementById("slider-belt-speed").addEventListener("input", (e) => {
   const spd = Number(e.target.value) / 10.0;
   factory.setBeltSpeed(spd);
   postCmd({ action: "SET_BELT", speed_mm_s: Math.round(spd * 1000) });
-  const winMs = factory.getDeadlineWindowMs().toFixed(1);
-  document.getElementById("val-belt-speed").textContent = `${spd.toFixed(1)} m/s (\u00B1${winMs}ms)`;
+  document.getElementById("val-belt-speed").textContent = `${spd.toFixed(1)} m/s`;
   drawJitterOscilloscope();
   updateBenchmarkStatsUI();
 });
@@ -550,22 +548,32 @@ factory.renderer.setAnimationLoop(() => {
       const jobCmd = factory.computeScheduleFromOpticalTrigger(trig);
       postCmd({ action: "SCHEDULE_SORT", ...jobCmd });
 
-      const cls =
-        trig.material === "METAL"
-          ? "log-metal"
-          : trig.material === "HAZARD"
-          ? "log-hazard"
-          : "log-plastic";
-      appendLog(
-        "cv-detection-log",
-        `<span class="${cls}">#${trig.trackId} ${trig.material}</span> ` +
-          `S:${trig.meanSat.toFixed(2)} R:${trig.specRatio.toFixed(2)} &rarr; C0${trig.nozzle} ${(jobCmd.delay_us / 1000).toFixed(0)}ms`
-      );
+      appendLogRow("cv-detection-log", {
+        first: "Browser",
+        item: `#${trig.trackId}`,
+        material: trig.material,
+        chute: String(trig.nozzle),
+        time: `${(jobCmd.delay_us / 1000).toFixed(0)} ms`,
+        title: `Saturation ${trig.meanSat.toFixed(2)}, highlight ratio ${trig.specRatio.toFixed(2)}`,
+      });
     }
   }
 
+  placeChuteCounts();
+
   // Keep the headset wall live while the belt is paused too (throttled to 5 Hz inside)
-  factory.updateVRWallOverlay(state.activeBanner, factory.counts);
+  const q = state.bench.QNX8;
+  factory.updateVRWallOverlay({
+    online: state.qnxConnected,
+    hits: q.hits,
+    total: q.total,
+    worst: q.total ? fmtLateness(q.maxUs) : "",
+    window: `\u00B1${factory.getDeadlineWindowMs().toFixed(1)} ms`,
+    belt: `${factory.beltSpeed.toFixed(1)} m/s`,
+    stress: `${state.stressThreads} ${state.stressThreads === 1 ? "thread" : "threads"}`,
+    vision: state.visionMode,
+    counts: factory.counts,
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -642,7 +650,7 @@ function handleQnxVision(msg) {
   state.qnxBlobsTs = performance.now();
   if (state.visionMode === "QNX") {
     const pill = document.getElementById("cv-source-pill");
-    pill.textContent = `QNX ${msg.classifier} \u00B7 ${Number(msg.fps).toFixed(0)} fps \u00B7 ${Number(msg.proc_us).toFixed(0)}\u03BCs/frame`;
+    pill.textContent = `Classified on QNX (${msg.classifier}) at ${Number(msg.fps).toFixed(0)} fps, ${Number(msg.proc_us).toFixed(0)} \u00B5s per frame`;
   }
 }
 
@@ -650,13 +658,16 @@ function handleQnxSort(msg) {
   if (!isPrimaryTarget(msg.target)) return;
   const snap = state.frameSnapshots.get(msg.frame);
   const linked = snap ? factory.associateRemoteSort(msg.item_id, snap, msg.measured_x_m, msg.nozzle) : false;
-  const cls = msg.material === "METAL" ? "log-metal" : msg.material === "HAZARD" ? "log-hazard" : "log-plastic";
-  appendLog(
-    "cv-detection-log",
-    `<span class="log-qnx">QNX</span> <span class="${cls}">#${msg.track_id} ${msg.material}</span> ` +
-      `&rarr; C0${msg.nozzle} in ${(msg.travel_us / 1000).toFixed(0)}ms &middot; decided ${Number(msg.latency_us).toFixed(0)}\u03BCs after capture` +
-      (state.liveWebcamMode || linked ? "" : " &middot; (no belt item)")
-  );
+  appendLogRow("cv-detection-log", {
+    first: "QNX",
+    item: `#${msg.track_id}`,
+    material: msg.material,
+    chute: String(msg.nozzle),
+    time: `${(msg.travel_us / 1000).toFixed(0)} ms`,
+    title:
+      `Decided ${Number(msg.latency_us).toFixed(0)} \u00B5s after capture.` +
+      (state.liveWebcamMode || linked ? "" : " No matching object on the belt."),
+  });
 }
 
 function drawQnxOverlay() {
@@ -667,7 +678,7 @@ function drawQnxOverlay() {
   ctx.save();
   ctx.setLineDash([4, 3]);
   ctx.lineWidth = 1.4;
-  ctx.font = "600 9.5px 'JetBrains Mono', monospace";
+  ctx.font = "600 12px Barlow, sans-serif";
   for (const b of state.qnxBlobs) {
     const x = b.x0 * sx - 3;
     const y = b.y0 * sy - 3;
@@ -675,12 +686,12 @@ function drawQnxOverlay() {
     const h = (b.y1 - b.y0) * sy + 6;
     ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
     ctx.strokeRect(x, y, w, h);
-    const label = `QNX ${b.material}`;
+    const label = `QNX: ${MATERIAL_NAMES[b.material] || b.material}`;
     const tw = ctx.measureText(label).width;
     ctx.fillStyle = "rgba(8, 10, 14, 0.9)";
-    ctx.fillRect(x, y + h + 1, tw + 8, 13);
+    ctx.fillRect(x, y + h + 1, tw + 8, 16);
     ctx.fillStyle = "#f4f4f5";
-    ctx.fillText(label, x + 4, y + h + 11);
+    ctx.fillText(label, x + 4, y + h + 13);
   }
   ctx.restore();
 }
@@ -689,10 +700,12 @@ function setVisionMode(mode) {
   state.visionMode = mode;
   const bB = document.getElementById("btn-vision-browser");
   const bQ = document.getElementById("btn-vision-qnx");
-  bB.className = mode === "BROWSER" ? "seg-btn active-posix" : "seg-btn";
-  bQ.className = mode === "QNX" ? "seg-btn active-qnx" : "seg-btn";
+  for (const [btn, on] of [[bB, mode === "BROWSER"], [bQ, mode === "QNX"]]) {
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", String(on));
+  }
   document.getElementById("cv-source-pill").textContent =
-    mode === "QNX" ? "Frames \u2192 QNX 8.0 classifier" : state.liveWebcamMode ? "Webcam \u00B7 Pixel Classifier" : "Overhead camera \u00B7 pixels only";
+    mode === "QNX" ? "Sending frames to QNX 8.0" : state.liveWebcamMode ? "Webcam, classified from pixels" : "Overhead camera, pixels only";
   postCmd({ action: "SET_VISION_MODE", mode });
   requestClockSync();
 }
@@ -713,11 +726,11 @@ function renderIo(msg) {
   const caps = msg.caps || null;
   const tag = document.getElementById("io-gpio-tag");
   tag.textContent = hw.gpio ? "GPIO: online" : "GPIO: offline";
-  tag.className = hw.gpio ? "meta-tag ok" : "meta-tag";
-  const pins = (hw.valves || []).map((p, i) => (p >= 0 ? `C0${i + 1}\u2192${p}` : `C0${i + 1}\u2192\u2013`)).join(" ");
-  setKv("io-valves", hw.gpio ? `${pins} \u00B7 ${hw.valve_ms}ms \u00B7 ${hw.valve_opens} opens` : `${pins || "\u2013"} (not wired)`, hw.gpio ? "ok" : "muted");
+  tag.className = hw.gpio ? "note ok" : "note";
+  const pins = (hw.valves || []).map((p, i) => (p >= 0 ? `${i + 1} on GPIO${p}` : `${i + 1} unassigned`)).join(", ");
+  setKv("io-valves", hw.gpio ? `${pins}; ${hw.valve_ms} ms pulse, ${hw.valve_opens} openings` : "not wired", hw.gpio ? "ok" : "muted");
   setKv("io-servo", hw.servo >= 0 ? `GPIO${hw.servo} PWM 50 Hz` : "off", hw.gpio && hw.servo >= 0 ? "ok" : "muted");
-  setKv("io-presence", hw.presence >= 0 ? `GPIO${hw.presence} \u00B7 ${hw.presence_count} edges` : "off", hw.gpio && hw.presence >= 0 ? "ok" : "muted");
+  setKv("io-presence", hw.presence >= 0 ? `GPIO${hw.presence}, ${hw.presence_count} edges` : "off", hw.gpio && hw.presence >= 0 ? "ok" : "muted");
   setKv("io-distance", hw.distance_cm === null || hw.distance_cm === undefined ? "no echo" : `${Number(hw.distance_cm).toFixed(1)} cm`, hw.distance_cm != null ? "ok" : "muted");
   setKv("io-thermal", hw.thermal_c === null || hw.thermal_c === undefined ? "no /dev/thermal" : `${Number(hw.thermal_c).toFixed(1)} \u00B0C`, hw.thermal_c != null ? "ok" : "muted");
   if (msg.camera !== undefined) {
@@ -727,8 +740,8 @@ function renderIo(msg) {
     setKv(
       "io-vision",
       vis.frames > 0
-        ? `${vis.classifier} \u00B7 ${Number(vis.fps).toFixed(0)} fps \u00B7 ${Number(vis.proc_us).toFixed(0)}\u03BCs \u00B7 ${vis.triggers} sorts`
-        : `${vis.classifier} \u00B7 waiting for frames`,
+        ? `${Number(vis.fps).toFixed(0)} fps, ${Number(vis.proc_us).toFixed(0)} \u00B5s per frame, ${vis.triggers} sorts`
+        : "waiting for frames",
       vis.frames > 0 ? "ok" : "muted"
     );
   }
@@ -746,19 +759,19 @@ function renderTrace(t) {
   btn.disabled = t.state === "running";
   if (t.state === "running") {
     tag.textContent = "capturing\u2026";
-    tag.className = "meta-tag busy";
+    tag.className = "note busy";
   } else if (t.state === "error") {
     tag.textContent = "failed";
-    tag.className = "meta-tag err";
-    appendLog("pulse-log", `<span class="log-miss">trace failed</span> ${(t.log || []).slice(-1)[0] || ""}`);
+    tag.className = "note err";
+    appendLogMessage("pulse-log", `Kernel trace failed. ${(t.log || []).slice(-1)[0] || ""}`, "is-late");
   } else if (t.state === "done") {
     tag.textContent = "ready";
-    tag.className = "meta-tag ok";
+    tag.className = "note ok";
     const s = t.summary || {};
     const lat = s.actuator_ready_to_running_us;
     setKv("trace-wakeups", `${s.actuator_wakeups ?? 0} in ${Number(s.duration_ms || 0).toFixed(0)} ms`);
-    setKv("trace-lat-med", lat ? `${lat.median.toFixed(1)} \u03BCs` : "\u2013", lat ? "ok" : "muted");
-    setKv("trace-lat-max", lat ? `${lat.max.toFixed(1)} \u03BCs` : "\u2013", lat ? "ok" : "muted");
+    setKv("trace-lat-med", lat ? `${lat.median.toFixed(1)} \u00B5s` : "\u2013", lat ? "ok" : "muted");
+    setKv("trace-lat-max", lat ? `${lat.max.toFixed(1)} \u00B5s` : "\u2013", lat ? "ok" : "muted");
     setKv("trace-preempt", String(s.actuator_preempted_our_stress_threads ?? 0));
     state.lastTraceUrl = t.url;
     openBtn.disabled = !t.url;
@@ -793,6 +806,8 @@ document.getElementById("btn-trace").addEventListener("click", () => postCmd({ a
 document.getElementById("btn-trace-open").addEventListener("click", openTraceInPerfetto);
 setInterval(requestClockSync, 2000);
 
+setEmptyLogPlaceholder("pulse-log");
+setEmptyLogPlaceholder("cv-detection-log");
 drawJitterOscilloscope();
 syncChuteCountersUI();
 connectEventStream();

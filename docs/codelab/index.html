@@ -3,177 +3,73 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>QNX 8.0 // CODELAB — Deterministic Vision-to-Actuator Sorting</title>
+  <title>QNX 8.0 codelab: Deterministic Vision-to-Actuator Sorting</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <style>
+    /* Same palette and type as web/css/style.css */
     :root {
-      --bg: #0a0b0d;
-      --sidebar: #0f1115;
-      --card: #15181e;
-      --line: #282d37;
-      --orange: #10b981;
-      --phosphor: #2ee59d;
-      --fg: #eceff4;
-      --muted: #828a99;
-      --mono: "JetBrains Mono", "SF Mono", Menlo, monospace;
-      --ui: "Inter", -apple-system, "Segoe UI", sans-serif;
+      --field: #dfe5e6; --panel: #f5f8f8; --well: #e6ebec; --line: #cbd4d6;
+      --ink: #14252c; --ink-2: #4b5e66; --action: #0d5c75; --action-deep: #094557;
+      --sans: "Barlow", "DIN Alternate", "Helvetica Neue", Arial, sans-serif;
+      --code: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: var(--ui);
-      background: var(--bg);
-      color: var(--fg);
-      display: flex;
-      min-height: 100vh;
-    }
-    aside {
-      width: 310px;
-      background: var(--sidebar);
-      border-right: 1px solid var(--line);
-      padding: 20px 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      position: sticky;
-      top: 0;
-      height: 100vh;
-    }
-    .tag {
-      font-family: var(--mono);
-      font-size: 10.5px;
-      font-weight: 700;
-      letter-spacing: 0.08em;
-      color: #fff;
-      background: var(--orange);
-      padding: 3px 8px;
-      width: fit-content;
-      margin-bottom: 6px;
-    }
-    aside h1 { font-size: 16px; line-height: 1.35; margin-bottom: 12px; }
-    .step-btn {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 9px 10px;
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--muted);
-      text-align: left;
-      cursor: pointer;
-      font-family: var(--mono);
-      font-size: 11.5px;
-      font-weight: 600;
-    }
-    .step-btn .num {
-      width: 22px; height: 22px;
-      background: var(--card);
-      border: 1px solid var(--line);
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 10.5px;
-      flex-shrink: 0;
-    }
-    .step-btn.active {
-      background: var(--card);
-      border-color: var(--line);
-      border-left: 3px solid var(--orange);
-      color: var(--fg);
-    }
-    .step-btn.active .num {
-      background: var(--orange);
-      border-color: var(--orange);
-      color: #fff;
-    }
-    main {
-      flex: 1;
-      max-width: 880px;
-      padding: 38px 46px;
-    }
+    html { color-scheme: light; }
+    body { font-family: var(--sans); font-size: 17px; line-height: 1.55; background: var(--panel); color: var(--ink); display: flex; min-height: 100vh; -webkit-font-smoothing: antialiased; }
+    :focus-visible { outline: 2px solid var(--action); outline-offset: 2px; }
+    aside { width: 320px; flex-shrink: 0; background: var(--field); padding: 28px 20px; display: flex; flex-direction: column; gap: 4px; position: sticky; top: 0; height: 100vh; overflow-y: auto; }
+    .tag { color: var(--ink-2); font-size: 15px; }
+    aside h1 { font-size: 21px; font-weight: 600; line-height: 1.3; margin-bottom: 18px; }
+    .step-btn { display: flex; align-items: baseline; gap: 10px; padding: 9px 12px; border: 0; border-radius: 4px; background: transparent; color: var(--ink-2); text-align: left; cursor: pointer; font: 500 16px/1.35 var(--sans); }
+    .step-btn:hover { color: var(--ink); background: var(--well); }
+    .step-btn .num { min-width: 14px; font-variant-numeric: tabular-nums; }
+    .step-btn.active { background: var(--action); color: #fff; }
+    main { flex: 1; min-width: 0; max-width: 860px; padding: 44px 56px; }
     .step-pane { display: none; }
     .step-pane.active { display: block; }
-    .meta {
-      font-family: var(--mono);
-      color: var(--orange);
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.08em;
-      margin-bottom: 8px;
-      text-transform: uppercase;
-    }
-    h2 { font-size: 25px; margin-bottom: 16px; letter-spacing: -0.01em; }
-    p { line-height: 1.65; color: #c7cedb; margin-bottom: 14px; font-size: 15px; }
-    ul, ol { margin: 0 0 16px 22px; line-height: 1.65; color: #c7cedb; font-size: 15px; }
-    code { font-family: var(--mono); font-size: 0.88em; color: var(--phosphor); }
-    pre {
-      background: #06080b;
-      border: 1px solid var(--line);
-      padding: 14px 16px;
-      overflow-x: auto;
-      font-family: var(--mono);
-      font-size: 12.5px;
-      line-height: 1.55;
-      color: #dce4f2;
-      margin-bottom: 18px;
-    }
-    .callout {
-      background: rgba(46, 229, 157, 0.07);
-      border: 1px solid rgba(46, 229, 157, 0.28);
-      border-left: 3px solid var(--phosphor);
-      padding: 12px 15px;
-      margin-bottom: 18px;
-      font-size: 14px;
-      color: #d6f5e7;
-    }
-    .nav-row {
-      display: flex;
-      justify-content: space-between;
-      margin-top: 28px;
-      padding-top: 18px;
-      border-top: 1px solid var(--line);
-    }
-    .nav-btn {
-      height: 36px;
-      padding: 0 16px;
-      border: 1px solid var(--line);
-      background: var(--card);
-      color: var(--fg);
-      font-family: var(--mono);
-      font-size: 11.5px;
-      font-weight: 600;
-      letter-spacing: 0.05em;
-      cursor: pointer;
-      text-decoration: none;
-      display: inline-flex;
-      align-items: center;
-    }
-    .nav-btn.primary {
-      background: var(--orange);
-      border-color: var(--orange);
-      color: #fff;
+    .meta { color: var(--ink-2); margin-bottom: 4px; }
+    h2 { font-size: 31px; font-weight: 600; line-height: 1.2; margin-bottom: 18px; letter-spacing: -0.01em; text-wrap: balance; }
+    p { margin-bottom: 16px; max-width: 72ch; }
+    ul, ol { margin: 0 0 18px 22px; max-width: 72ch; }
+    li { margin-bottom: 8px; }
+    a { color: var(--action); }
+    code { font-family: var(--code); font-size: 0.86em; background: var(--well); border-radius: 3px; padding: 1px 5px; overflow-wrap: anywhere; }
+    pre { background: var(--ink); color: #e4edf0; border-radius: 6px; padding: 18px 20px; overflow-x: auto; font-family: var(--code); font-size: 14px; line-height: 1.6; margin-bottom: 20px; }
+    pre code { background: none; padding: 0; color: inherit; font-size: inherit; }
+    .callout { background: var(--well); border-radius: 6px; padding: 16px 20px; margin-bottom: 20px; }
+    .nav-row { display: flex; justify-content: space-between; margin-top: 32px; }
+    .nav-btn { min-height: 40px; padding: 0 18px; border: 1px solid #9fb0b6; border-radius: 4px; background: transparent; color: var(--ink); font: 500 16px/1 var(--sans); cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }
+    .nav-btn:hover { background: var(--well); }
+    .nav-btn.primary { background: var(--action); border-color: var(--action); color: #fff; }
+    .nav-btn.primary:hover { background: var(--action-deep); }
+    @media (max-width: 820px) {
+      body { display: block; }
+      aside { width: auto; height: auto; position: static; padding: 20px 16px; }
+      main { padding: 24px 16px; }
+      h2 { font-size: 26px; }
     }
   </style>
 </head>
 <body>
   <aside>
-    <span class="tag">QNX SDP 8.0 // CODELAB</span>
+    <span class="tag">QNX SDP 8.0 codelab</span>
     <h1>Deterministic Vision-to-Actuator Conveyor Control</h1>
-    <button class="step-btn active" data-step="0"><span class="num">01</span> Why RTOS Determinism Matters</button>
-    <button class="step-btn" data-step="1"><span class="num">02</span> Pixel-Only Vision</button>
-    <button class="step-btn" data-step="2"><span class="num">03</span> QNX 8.0 Kernel Timer Pulses</button>
-    <button class="step-btn" data-step="3"><span class="num">04</span> secpol &amp; mkifs (untested)</button>
-    <button class="step-btn" data-step="4"><span class="num">05</span> Build with qcc &amp; Boot QEMU</button>
-    <button class="step-btn" data-step="5"><span class="num">06</span> Meta Quest 3S VR Walkthrough</button>
+    <button class="step-btn active" data-step="0"><span class="num">1</span> Why RTOS Determinism Matters</button>
+    <button class="step-btn" data-step="1"><span class="num">2</span> Pixel-Only Vision</button>
+    <button class="step-btn" data-step="2"><span class="num">3</span> QNX 8.0 Kernel Timer Pulses</button>
+    <button class="step-btn" data-step="3"><span class="num">4</span> secpol &amp; mkifs (untested)</button>
+    <button class="step-btn" data-step="4"><span class="num">5</span> Build with qcc &amp; Boot QEMU</button>
+    <button class="step-btn" data-step="5"><span class="num">6</span> Meta Quest 3S VR Walkthrough</button>
     <div style="margin-top:auto;padding-top:14px;">
-      <a href="/" class="nav-btn primary" style="width:100%;justify-content:center;">&larr; RETURN TO SIMULATOR</a>
+      <a href="/" class="nav-btn primary" style="width:100%;justify-content:center;">Back to the dashboard</a>
     </div>
   </aside>
 
   <main>
     <section class="step-pane active" data-pane="0">
-      <div class="meta">01 // PROBLEM STATEMENT &bull; 04 MIN</div>
+      <div class="meta">Step 1 of 6, 4 min</div>
       <h2>Why a Late Valve Breaks High-Speed Optical Sorting</h2>
       <p>
         On an industrial waste-recycling belt moving at <strong>2.4 m/s (2.4 mm/ms)</strong>, an overhead optical sensor classifies incoming scrap (aluminum/steel metal, PET polymer bottles, and lithium-ion battery cells) and schedules downstream compressed-air valves.
@@ -191,7 +87,7 @@
     </section>
 
     <section class="step-pane" data-pane="1">
-      <div class="meta">02 // SENSOR ARCHITECTURE &bull; 05 MIN</div>
+      <div class="meta">Step 2 of 6, 5 min</div>
       <h2>Pixel-Only Machine Vision</h2>
       <p>
         To match real factory hardware, <code>web/js/cv_pipeline.js</code> has <strong>zero access</strong> to 3D scene meshes or coordinates:
@@ -207,7 +103,7 @@
     </section>
 
     <section class="step-pane" data-pane="2">
-      <div class="meta">03 // MICROKERNEL IPC &bull; 10 MIN</div>
+      <div class="meta">Step 3 of 6, 10 min</div>
       <h2>QNX 8.0 Kernel Timer Pulses &amp; slog2 Telemetry</h2>
       <p>
         In <code>qnx/src/qnx_sorter_rt.c</code>, QNX 8.0 delivers a 16-byte microkernel pulse directly from the monotonic kernel timer interrupt into a priority-inheriting channel:
@@ -231,7 +127,7 @@ timer_settime(g_jobs[slot].qnx_timer, TIMER_ABSTIME, &amp;its, NULL);
     </section>
 
     <section class="step-pane" data-pane="3">
-      <div class="meta">04 // EXAMPLE FILES &bull; 05 MIN</div>
+      <div class="meta">Step 4 of 6, 5 min</div>
       <h2>Security Policy &amp; Image Buildfile (untested examples)</h2>
       <p>
         <code>qnx/secpol/optisort.secpol</code> is a small example policy: it gives the type <code>optisort_rt_t</code> the <code>priority:63</code> ability and the right to connect to the GPIO resource manager's channel. <code>qnx/ifs/optisort_qnx800.build</code> is a minimal <code>mkifs</code> buildfile that pushes the compiled policy and starts the controller.
@@ -250,7 +146,7 @@ allow optisort_rt_t rpi_gpio_t:channel connect;</pre>
     </section>
 
     <section class="step-pane" data-pane="4">
-      <div class="meta">05 // TARGET DEPLOYMENT &bull; 08 MIN</div>
+      <div class="meta">Step 5 of 6, 8 min</div>
       <h2>Cross-Compiling with qcc &amp; Booting QNX 8.0 in QEMU</h2>
       <p>Build the controller with <code>make -C qnx qnx</code> (after sourcing <code>qnxsdp-env.sh</code>) or <code>./scripts/build_qnx.sh</code>; compiling <code>qnx_sorter_rt.c</code> alone does not link because it needs the other files in <code>qnx/src/</code>.</p>
       <pre>make -C qnx host
@@ -263,7 +159,7 @@ allow optisort_rt_t rpi_gpio_t:channel connect;</pre>
     </section>
 
     <section class="step-pane" data-pane="5">
-      <div class="meta">06 // VR VERIFICATION &bull; 05 MIN</div>
+      <div class="meta">Step 6 of 6, 5 min</div>
       <h2>Meta Quest 3S VR Cell &amp; Deadline Monitor</h2>
       <pre>python3 server/bridge_server.py</pre>
       <ul>
@@ -273,8 +169,8 @@ allow optisort_rt_t rpi_gpio_t:channel connect;</pre>
     </section>
 
     <div class="nav-row">
-      <button id="prev-btn" class="nav-btn">&larr; PREV</button>
-      <button id="next-btn" class="nav-btn primary">NEXT STEP &rarr;</button>
+      <button id="prev-btn" class="nav-btn">Previous</button>
+      <button id="next-btn" class="nav-btn primary">Next step</button>
     </div>
   </main>
 
@@ -287,7 +183,7 @@ allow optisort_rt_t rpi_gpio_t:channel connect;</pre>
       btns.forEach((b, i) => b.classList.toggle("active", i === cur));
       panes.forEach((p, i) => p.classList.toggle("active", i === cur));
       document.getElementById("prev-btn").style.visibility = cur === 0 ? "hidden" : "visible";
-      document.getElementById("next-btn").textContent = cur === panes.length - 1 ? "LAUNCH SIMULATOR" : "NEXT STEP \u2192";
+      document.getElementById("next-btn").textContent = cur === panes.length - 1 ? "Open the dashboard" : "Next step";
     }
     btns.forEach((b) => b.addEventListener("click", () => show(Number(b.dataset.step))));
     document.getElementById("prev-btn").addEventListener("click", () => show(cur - 1));

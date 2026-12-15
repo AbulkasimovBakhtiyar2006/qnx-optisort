@@ -1,56 +1,26 @@
 /**
- * QNX // OPTISORT XR — High-Fidelity 3D Industrial Sorting Cell & Meta Quest 3S VR Rig
+ * OptiSort: 3D sorting line for the desktop page and the Meta Quest 3S headset
  *
- * - ACES Filmic PBR rendering with soft shadows, industrial hall trusses, epoxy floor,
- *   OSHA hazard perimeter markings, motorized belt drums, optical scanner hood,
- *   pressurized pneumatic manifold, and stencil-marked steel hoppers.
- * - Proper WebXR operator rig (xrRig positioned on the operator catwalk at Z = +1.52m)
- *   with dual Quest 3S laser pointers, 3D hover reticles, and controller haptics.
- * - Isolated top-down Orthographic machine-vision sensor (160x100 RGBA) for zero-cheat CV.
+ * - One light studio for both: the line stands on the page colour. The headset adds a floor with
+ *   a 1 m grid, an information wall and four buttons.
+ * - WebXR operator rig (xrRig stands in front of the line at Z = +1.48 m) with two laser pointers
+ *   and controller haptics.
+ * - Isolated top-down orthographic machine-vision sensor (160x100 RGBA) that sees pixels only.
  */
 
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { RGBELoader } from "three/addons/loaders/RGBELoader.js";
+import { drawWasteIcon } from "./icons.js";
 
 // CC0 HDRI "Industrial Workshop Foundry" by Dimitrios Savva & Jarod Guest, Poly Haven
-// (https://polyhaven.com/a/industrial_workshop_foundry). The 1k HDR lights the scene,
-// the 4k tone-mapped JPG is the visible hall around the operator.
+// (https://polyhaven.com/a/industrial_workshop_foundry). It only lights the scene and is never shown.
 const HALL_HDR_URL = "./assets/hdri/industrial_workshop_foundry_1k.hdr";
-const HALL_JPG_URL = "./assets/hdri/industrial_workshop_foundry_4k.jpg";
 
 // Opt-in: ?xrlayer=1 shows the telemetry wall as a WebXR quad layer, composited by the
 // headset at native resolution (sharpest text). Default is the regular in-scene mesh.
 const USE_XR_WALL_LAYER = new URLSearchParams(location.search).has("xrlayer");
-
-// Sphere whose lower half is flattened into a floor at `height` below its centre, so an
-// equirect photo reads as a room with a real ground instead of an infinite backdrop.
-// Same construction as three.js GroundedSkybox (r161+), which our pinned r160 lacks.
-function makeGroundedSkybox(map, height, radius, resolution = 96) {
-  const geometry = new THREE.SphereGeometry(radius, 2 * resolution, resolution);
-  geometry.scale(1, 1, -1);
-  const pos = geometry.getAttribute("position");
-  const v = new THREE.Vector3();
-  for (let i = 0; i < pos.count; i++) {
-    v.fromBufferAttribute(pos, i);
-    if (v.y < 0) {
-      const y1 = (-height * 3) / 2;
-      const f = v.y < y1 ? -height / v.y : 1 - (v.y * v.y) / (3 * y1 * y1);
-      v.multiplyScalar(f);
-      v.toArray(pos.array, 3 * i);
-    }
-  }
-  pos.needsUpdate = true;
-  const mesh = new THREE.Mesh(
-    geometry,
-    // The JPG is already tone-mapped: show it as-is, unfogged
-    new THREE.MeshBasicMaterial({ map, depthWrite: false, toneMapped: false, fog: false })
-  );
-  mesh.position.y = height - 0.01;
-  mesh.renderOrder = -1;
-  return mesh;
-}
 
 // Canvas UI shown in the headset: crisp, true-colour and unaffected by tone mapping or fog.
 function makeUiTexture(canvas, renderer) {
@@ -62,6 +32,23 @@ function makeUiTexture(canvas, renderer) {
 
 function makeUiMaterial(tex) {
   return new THREE.MeshBasicMaterial({ map: tex, toneMapped: false, fog: false });
+}
+
+// The line stands on the page itself, so the backdrop equals --field in style.css.
+const STUDIO = 0xdfe5e6;
+const DESKTOP_FOV = 28;
+const STREAMS = { 1: 0x3f6f9c, 2: 0x2c8a63, 3: 0xe07b00, reject: 0x7b8a91 }; // as in style.css
+const UI = { panel: "#f5f8f8", well: "#e6ebec", line: "#cbd4d6", ink: "#14252c", ink2: "#4b5e66", action: "#0d5c75", late: "#c3161c" };
+const UI_FONT = "Barlow, 'Helvetica Neue', Arial, sans-serif";
+const hex = (n) => "#" + n.toString(16).padStart(6, "0");
+
+// Paint a canvas now, and again once the web font has arrived.
+function paintWithFont(tex, paint) {
+  paint();
+  Promise.all([500, 600].map((w) => document.fonts.load(`${w} 40px Barlow`))).then(() => {
+    paint();
+    tex.needsUpdate = true;
+  }, () => {});
 }
 
 export class FactoryXR {
@@ -91,11 +78,14 @@ export class FactoryXR {
     this._savedViewport = new THREE.Vector4();
 
     this._initScene();
-    this._buildIndustrialHall();
+    this._buildHeadsetRoom();
     this._buildConveyorMachine();
     this._buildOverheadOpticalCamera();
     this._buildVRTelemetryWall();
+    this._buildStudioShadows();
     this._initXRControllers();
+    this._setImmersive(false);
+    this._frameLine();
 
     this.clock = new THREE.Clock();
     window.addEventListener("resize", () => this._onResize());
@@ -110,11 +100,10 @@ export class FactoryXR {
     const h = this.container.clientHeight || 420;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x232a35);
-    this.scene.fog = new THREE.FogExp2(0x232a35, 0.035);
+    this.scene.background = new THREE.Color(STUDIO);
+    this.scene.fog = new THREE.FogExp2(STUDIO, 0.035);
 
-    this.camera = new THREE.PerspectiveCamera(45, w / h, 0.05, 80);
-    this.camera.position.set(0.6, 2.4, 3.35);
+    this.camera = new THREE.PerspectiveCamera(DESKTOP_FOV, w / h, 0.05, 80);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
@@ -143,12 +132,13 @@ export class FactoryXR {
     this.scene.add(this.xrRig);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.target.set(0.3, 0.86, 0.0);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.07;
     this.controls.maxPolarAngle = Math.PI * 0.485;
     this.controls.minDistance = 1.1;
-    this.controls.maxDistance = 6.5;
+    this.controls.maxDistance = 16;
+    this.controls.enableZoom = false; // the wheel scrolls the page
+    this.controls.addEventListener("start", () => (this._userOrbited = true));
 
     // Industrial High-Bay Lighting
     const ambient = new THREE.HemisphereLight(0xdbe6f5, 0x1a1e26, 0.75);
@@ -185,76 +175,89 @@ export class FactoryXR {
       () => pmrem.dispose() // keep RoomEnvironment if the HDR is missing
     );
 
-    new THREE.TextureLoader().load(HALL_JPG_URL, (tex) => {
-      tex.colorSpace = THREE.SRGBColorSpace;
-      tex.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
-      // Photo taken ~1.7 m above the floor; centred on the workcell, aisle turned to face the rig
-      this.skybox = makeGroundedSkybox(tex, 1.7, 30);
-      this.skybox.position.x = 0.15;
-      this.skybox.position.z = 0.3;
-      this.skybox.rotation.y = -Math.PI / 2; // yellow-lined aisle runs away behind the belt
-      this.scene.add(this.skybox);
+  }
+
+  /** The headset adds a floor, the information wall and the 3D buttons. */
+  _setImmersive(on) {
+    this.headsetGroup.visible = on;
+  }
+
+  /** Fit the whole line (about 4.6 m wide, 2.2 m tall) in the desktop view. */
+  _frameLine() {
+    // A headset session leaves its own field of view on the camera
+    this.camera.fov = DESKTOP_FOV;
+    this.camera.zoom = 1;
+    this.camera.updateProjectionMatrix();
+    const halfTan = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
+    const dist = Math.max(4.6 / (2 * halfTan * this.camera.aspect), 2.45 / (2 * halfTan)) + 0.3;
+    const target = new THREE.Vector3(0.17, 0.66, 0.1);
+    const dir = new THREE.Vector3(0, 0.4, 1).normalize();
+    this.controls.target.copy(target);
+    this.camera.position.copy(target).addScaledVector(dir, dist);
+    this.controls.update();
+  }
+
+  /** Where the front foot of a hopper (1-3, 4 = reject) lands in the viewport, in CSS pixels. */
+  hopperAnchor(id, w, h) {
+    const v = (this._anchor ||= new THREE.Vector3());
+    if (id === 4) v.set(2.1, 0.01, 0.27);
+    else v.set(this.nozzlePositionsX[id], 0.01, 0.79);
+    v.project(this.camera);
+    return { x: ((v.x + 1) / 2) * w, y: ((1 - v.y) / 2) * h };
+  }
+
+  /** Soft contact shadows. Painted, not computed: real shadows would also reach the CV sensor. */
+  _buildStudioShadows() {
+    const shadows = new THREE.Group();
+    this.scene.add(shadows);
+    const c = document.createElement("canvas");
+    c.width = c.height = 128;
+    const ctx = c.getContext("2d");
+    const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+    g.addColorStop(0, "rgba(20,37,44,0.5)");
+    g.addColorStop(0.45, "rgba(20,37,44,0.26)");
+    g.addColorStop(1, "rgba(20,37,44,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 128, 128);
+    const mat = new THREE.MeshBasicMaterial({
+      map: new THREE.CanvasTexture(c),
+      transparent: true,
+      depthWrite: false,
+      toneMapped: false,
+      fog: false,
     });
+    const add = (x, z, w, d) => {
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(w, d), mat);
+      m.rotation.x = -Math.PI / 2;
+      m.position.set(x, 0.002, z);
+      shadows.add(m);
+    };
+    add(0, 0, 4.2, 1.5);
+    for (const x of [-1.68, -0.56, 0.56, 1.68]) add(x, 0, 0.5, 1.0);
+    for (const id of [1, 2, 3]) add(this.nozzlePositionsX[id], 0.58, 0.72, 0.8);
+    add(2.1, 0, 0.8, 0.95);
   }
 
   _makeFloorTexture() {
+    // 24 m across: slightly darker than the backdrop underfoot, a faint 1 m grid, fading out to
+    // the backdrop colour so there is no visible edge or horizon line.
     const c = document.createElement("canvas");
-    c.width = 512;
-    c.height = 512;
+    c.width = c.height = 2048;
     const ctx = c.getContext("2d");
-
-    ctx.fillStyle = "#12151a";
-    ctx.fillRect(0, 0, 512, 512);
-
-    // Subtle concrete aggregate speckle
-    for (let i = 0; i < 1400; i++) {
-      const v = 16 + ((Math.random() * 16) | 0);
-      ctx.fillStyle = `rgb(${v},${v + 2},${v + 5})`;
-      ctx.fillRect(Math.random() * 512, Math.random() * 512, 2, 2);
+    ctx.fillStyle = "#c9d2d4";
+    ctx.fillRect(0, 0, 2048, 2048);
+    ctx.fillStyle = "#b9c5c8";
+    for (let m = 0; m <= 24; m++) {
+      const p = (m * 2048) / 24;
+      ctx.fillRect(p - 1, 0, 2, 2048);
+      ctx.fillRect(0, p - 1, 2048, 2);
     }
-
-    // Precision expansion joints
-    ctx.strokeStyle = "#1c2129";
-    ctx.lineWidth = 2;
-    for (let p = 0; p <= 512; p += 128) {
-      ctx.beginPath();
-      ctx.moveTo(p, 0);
-      ctx.lineTo(p, 512);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(0, p);
-      ctx.lineTo(512, p);
-      ctx.stroke();
-    }
-
-    const tex = new THREE.CanvasTexture(c);
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    tex.repeat.set(7, 7);
-    return tex;
-  }
-
-  _makeHazardStripeTexture() {
-    const c = document.createElement("canvas");
-    c.width = 256;
-    c.height = 32;
-    const ctx = c.getContext("2d");
-    ctx.fillStyle = "#15171a";
-    ctx.fillRect(0, 0, 256, 32);
-    ctx.fillStyle = "#d99b16";
-    for (let x = -32; x < 288; x += 32) {
-      ctx.beginPath();
-      ctx.moveTo(x, 32);
-      ctx.lineTo(x + 16, 0);
-      ctx.lineTo(x + 30, 0);
-      ctx.lineTo(x + 14, 32);
-      ctx.closePath();
-      ctx.fill();
-    }
-    const tex = new THREE.CanvasTexture(c);
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.repeat.set(8, 1);
-    return tex;
+    const g = ctx.createRadialGradient(1024, 1024, 120, 1024, 1024, 1000);
+    g.addColorStop(0, "rgba(223,229,230,0)");
+    g.addColorStop(1, hex(STUDIO));
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 2048, 2048);
+    return makeUiTexture(c, this.renderer);
   }
 
   _makeBeltTexture() {
@@ -279,94 +282,47 @@ export class FactoryXR {
     return tex;
   }
 
-  _buildIndustrialHall() {
+  _buildHeadsetRoom() {
     this.facilityGroup = new THREE.Group();
     this.scene.add(this.facilityGroup);
+    this.headsetGroup = new THREE.Group();
+    this.scene.add(this.headsetGroup);
 
-    // Sealed epoxy concrete floor
-    // Epoxy slab under the workcell only; the HDRI hall supplies the floor beyond it
-    const floorTex = this._makeFloorTexture();
-    floorTex.repeat.set(2.6, 1.85);
-    floorTex.colorSpace = THREE.SRGBColorSpace; // dark epoxy, as painted
-    const floor = new THREE.Mesh(
-      new THREE.BoxGeometry(8.2, 0.03, 5.8),
-      new THREE.MeshStandardMaterial({
-        map: floorTex,
-        roughness: 0.78,
-        metalness: 0.12,
-      })
+    const floor = new THREE.Mesh(new THREE.CircleGeometry(12, 64), makeUiMaterial(this._makeFloorTexture()));
+    floor.rotation.x = -Math.PI / 2;
+    floor.position.set(0.15, -0.004, 0);
+    this.headsetGroup.add(floor);
+
+    // The headset framebuffer converts the plain clear colour differently from meshes, which would
+    // leave a seam at the horizon. A backdrop mesh goes through the same path as the floor.
+    const backdrop = new THREE.Mesh(
+      new THREE.SphereGeometry(30, 32, 16),
+      new THREE.MeshBasicMaterial({ color: STUDIO, side: THREE.BackSide, toneMapped: false, fog: false })
     );
-    floor.position.set(0.15, -0.016, 0); // top face just below the hazard stripes
-    floor.receiveShadow = true;
-    this.facilityGroup.add(floor);
+    this.headsetGroup.add(backdrop);
 
-    // OSHA safety perimeter hazard border around conveyor workcell
-    const stripeMat = new THREE.MeshBasicMaterial({ map: this._makeHazardStripeTexture() });
-    const frontLine = new THREE.Mesh(new THREE.PlaneGeometry(4.8, 0.08), stripeMat);
-    frontLine.rotation.x = -Math.PI / 2;
-    frontLine.position.set(0.15, 0.003, 1.05);
-    const backLine = frontLine.clone();
-    backLine.position.set(0.15, 0.003, -0.85);
-    this.facilityGroup.add(frontLine, backLine);
-
-    // Operator standing platform mat (where Quest 3S user stands in VR)
-    const pad = new THREE.Mesh(
-      new THREE.BoxGeometry(1.4, 0.025, 0.85),
-      new THREE.MeshStandardMaterial({ color: 0x1c2028, metalness: 0.4, roughness: 0.65 })
+    // Where the operator stands
+    const spot = new THREE.Mesh(
+      new THREE.RingGeometry(0.42, 0.45, 64),
+      new THREE.MeshBasicMaterial({ color: 0x0d5c75, toneMapped: false, fog: false })
     );
-    pad.position.set(0.15, 0.012, 1.48);
-    this.facilityGroup.add(pad);
-
-    // Structural steel H-columns & overhead hall trusses (back wall + far sides only — never occluding front/orbit view)
-    const steelColumnMat = new THREE.MeshStandardMaterial({
-      color: 0x3b4452,
-      metalness: 0.65,
-      roughness: 0.42,
-    });
-    const colGeo = new THREE.BoxGeometry(0.18, 4.4, 0.18);
-
-    // Back-wall columns only at cz = -2.6
-    for (const cx of [-3.2, 0.15, 3.5]) {
-      const col = new THREE.Mesh(colGeo, steelColumnMat);
-      col.position.set(cx, 2.2, -2.6);
-      this.facilityGroup.add(col);
-    }
-
-    // Far-side columns only at cz = 2.6 (wide clear span across entire front of conveyor & hoppers)
-    for (const cx of [-3.6, 3.9]) {
-      const col = new THREE.Mesh(colGeo, steelColumnMat);
-      col.position.set(cx, 2.2, 2.6);
-      this.facilityGroup.add(col);
-
-      // Overhead side cross-beam connecting front-to-back high above workcell
-      const sideBeam = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.22, 5.4), steelColumnMat);
-      sideBeam.position.set(cx, 4.3, 0.0);
-      this.facilityGroup.add(sideBeam);
-    }
-
-    // Overhead lateral clear-span roof girders & high-bay LED fixtures
-    for (const bz of [-2.6, 0.0, 2.6]) {
-      const girder = new THREE.Mesh(new THREE.BoxGeometry(7.68, 0.20, 0.14), steelColumnMat);
-      girder.position.set(0.15, 4.3, bz);
-      this.facilityGroup.add(girder);
-    }
-    for (const lx of [-2.4, 0.15, 2.7]) {
-      const lamp = new THREE.Mesh(
-        new THREE.BoxGeometry(0.55, 0.04, 0.16),
-        new THREE.MeshBasicMaterial({ color: 0xfff3e0 })
-      );
-      lamp.position.set(lx, 4.18, 0.0);
-      this.facilityGroup.add(lamp);
-    }
+    spot.rotation.x = -Math.PI / 2;
+    spot.position.set(0.15, 0.004, 1.48);
+    this.headsetGroup.add(spot);
   }
 
   _buildConveyorMachine() {
+    const frame = new THREE.MeshStandardMaterial({ color: 0xf1f4f4, metalness: 0.05, roughness: 0.55 });
     const darkSteel = new THREE.MeshStandardMaterial({ color: 0x20252e, metalness: 0.72, roughness: 0.34 });
     const brushedAlum = new THREE.MeshStandardMaterial({ color: 0x6e7887, metalness: 0.82, roughness: 0.26 });
-    const safetyOrange = new THREE.MeshStandardMaterial({ color: 0xff5500, metalness: 0.35, roughness: 0.4 });
+    const accentMat = new THREE.MeshStandardMaterial({ color: 0x0d5c75, metalness: 0.1, roughness: 0.5 });
 
     // Heavy conveyor chassis & side rails
-    const chassis = new THREE.Mesh(new THREE.BoxGeometry(3.76, 0.15, 0.54), darkSteel);
+    const chassis = new THREE.Mesh(new THREE.BoxGeometry(3.76, 0.15, 0.54), frame);
+    // The overhead sensor sees a sliver of the chassis: it keeps the dark paint the CV was tuned on
+    this.chassis = chassis;
+    this.chassisViewMat = frame;
+    this.chassisPlainMat = darkSteel;
     chassis.position.set(0.0, 0.70, 0);
     chassis.castShadow = true;
     chassis.receiveShadow = true;
@@ -383,7 +339,7 @@ export class FactoryXR {
     const legGeo = new THREE.BoxGeometry(0.1, 0.68, 0.48);
     const footGeo = new THREE.BoxGeometry(0.18, 0.025, 0.56);
     for (const lx of [-1.68, -0.56, 0.56, 1.68]) {
-      const leg = new THREE.Mesh(legGeo, darkSteel);
+      const leg = new THREE.Mesh(legGeo, frame);
       leg.position.set(lx, 0.34, 0);
       leg.castShadow = true;
       const foot = new THREE.Mesh(footGeo, brushedAlum);
@@ -438,13 +394,13 @@ export class FactoryXR {
     // Optical Machine-Vision Scanner Hood at X = -0.70m
     const hoodGroup = new THREE.Group();
     const postGeo = new THREE.BoxGeometry(0.075, 0.86, 0.075);
-    const p1 = new THREE.Mesh(postGeo, darkSteel);
+    const p1 = new THREE.Mesh(postGeo, frame);
     p1.position.set(-0.70, 1.18, -0.30);
-    const p2 = new THREE.Mesh(postGeo, darkSteel);
+    const p2 = new THREE.Mesh(postGeo, frame);
     p2.position.set(-0.70, 1.18, 0.30);
-    const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.11, 0.68), darkSteel);
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.11, 0.68), frame);
     bridge.position.set(-0.70, 1.62, 0);
-    const accent = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.022, 0.69), safetyOrange);
+    const accent = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.022, 0.69), accentMat);
     accent.position.set(-0.70, 1.68, 0);
 
     // Industrial camera body & lens pointing down
@@ -458,9 +414,9 @@ export class FactoryXR {
 
     // Smoked acrylic side shields
     const shieldMat = new THREE.MeshStandardMaterial({
-      color: 0x101820,
+      color: 0x8fb3bf,
       transparent: true,
-      opacity: 0.32,
+      opacity: 0.3,
       roughness: 0.1,
     });
     const shield = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.42, 0.012), shieldMat);
@@ -472,15 +428,15 @@ export class FactoryXR {
     // Volumetric Optical Trigger Laser Sheet & Belt Line at X = -0.61m
     this.laserLine = new THREE.Mesh(
       new THREE.BoxGeometry(0.007, 0.005, 0.45),
-      new THREE.MeshBasicMaterial({ color: 0xff5500 })
+      new THREE.MeshBasicMaterial({ color: 0x35b6d6 })
     );
     this.laserLine.position.set(-0.61, 0.812, 0);
     this.laserSheet = new THREE.Mesh(
       new THREE.PlaneGeometry(0.44, 0.60),
       new THREE.MeshBasicMaterial({
-        color: 0xff5500,
+        color: 0x1b9dc0,
         transparent: true,
-        opacity: 0.09,
+        opacity: 0.16,
         side: THREE.DoubleSide,
       })
     );
@@ -500,9 +456,9 @@ export class FactoryXR {
     // 3 Pneumatic Solenoid Nozzles + Industrial Steel Recovery Hoppers
     this.nozzleBeacons = {};
     const stations = [
-      { id: 1, x: this.nozzlePositionsX[1], color: 0x66b3ff, code: "01 // METAL" },
-      { id: 2, x: this.nozzlePositionsX[2], color: 0x2ee59d, code: "02 // POLYMER" },
-      { id: 3, x: this.nozzlePositionsX[3], color: 0xff5500, code: "03 // LI-ION" },
+      { id: 1, x: this.nozzlePositionsX[1], color: STREAMS[1], code: "1 Metal", icon: "metal" },
+      { id: 2, x: this.nozzlePositionsX[2], color: STREAMS[2], code: "2 Plastic", icon: "plastic" },
+      { id: 3, x: this.nozzlePositionsX[3], color: STREAMS[3], code: "3 Li-ion", icon: "hazard" },
     ];
 
     for (const st of stations) {
@@ -530,42 +486,43 @@ export class FactoryXR {
       chute.position.set(st.x, 0.68, 0.34);
       this.facilityGroup.add(chute);
 
-      this._createIndustrialHopper(st.x, 0.58, st.color, st.code, false);
+      this._createIndustrialHopper(st.x, 0.58, st.color, st.code, st.icon, false);
     }
 
     // End-of-line REJECT hopper at X = +2.10m
-    this._createIndustrialHopper(2.10, 0.0, 0xff3344, "REJECT // MISS", true);
+    this._createIndustrialHopper(2.10, 0.0, STREAMS.reject, "Reject", "reject", true);
   }
 
-  _makeStencilLabel(text, accentHex) {
+  /** Sign on the front of a bin: the waste symbol with its name underneath. */
+  _makeBinSign(text, icon, accentHex) {
     const c = document.createElement("canvas");
-    c.width = 256;
-    c.height = 64;
+    c.width = 400;
+    c.height = 520;
     const ctx = c.getContext("2d");
-    ctx.fillStyle = "#14181f";
-    ctx.fillRect(0, 0, 256, 64);
-    const hex = "#" + accentHex.toString(16).padStart(6, "0");
-    ctx.fillStyle = hex;
-    ctx.fillRect(0, 0, 10, 64);
-    ctx.strokeStyle = "#2c3340";
-    ctx.lineWidth = 3;
-    ctx.strokeRect(1, 1, 254, 62);
-    ctx.fillStyle = "#eef2f8";
-    ctx.font = "bold 21px monospace";
-    ctx.fillText(text, 22, 40);
-    return makeUiTexture(c, this.renderer);
+    const ink = accentHex === STREAMS[3] ? UI.ink : "#ffffff"; // white on amber is hard to read
+    const tex = makeUiTexture(c, this.renderer);
+    paintWithFont(tex, () => {
+      ctx.fillStyle = hex(accentHex);
+      ctx.fillRect(0, 0, 400, 520);
+      drawWasteIcon(ctx, icon, 60, 44, 280, ink, 3.6);
+      ctx.fillStyle = ink;
+      ctx.font = `600 84px ${UI_FONT}`;
+      ctx.textAlign = "center";
+      ctx.fillText(text, 200, 448, 376);
+    });
+    return tex;
   }
 
-  _createIndustrialHopper(x, z, accentHex, labelText, isReject) {
+  _createIndustrialHopper(x, z, accentHex, labelText, icon, isReject) {
     const g = new THREE.Group();
     g.position.set(x, 0.27, z);
 
     const w = isReject ? 0.42 : 0.38;
     const d = isReject ? 0.54 : 0.42;
     const bodyMat = new THREE.MeshStandardMaterial({
-      color: 0x1a1e26,
-      metalness: 0.58,
-      roughness: 0.46,
+      color: 0xe3e9ea,
+      metalness: 0.05,
+      roughness: 0.6,
     });
     const body = new THREE.Mesh(new THREE.BoxGeometry(w, 0.52, d), bodyMat);
     body.castShadow = true;
@@ -583,7 +540,7 @@ export class FactoryXR {
     // Dark interior cavity
     const cavity = new THREE.Mesh(
       new THREE.PlaneGeometry(w - 0.04, d - 0.04),
-      new THREE.MeshBasicMaterial({ color: 0x07080b })
+      new THREE.MeshBasicMaterial({ color: 0x26353c })
     );
     cavity.rotation.x = -Math.PI / 2;
     cavity.position.y = 0.279;
@@ -591,10 +548,10 @@ export class FactoryXR {
 
     // Front stencil placard facing operator (+Z)
     const placard = new THREE.Mesh(
-      new THREE.PlaneGeometry(w * 0.88, 0.11),
-      makeUiMaterial(this._makeStencilLabel(labelText, accentHex))
+      new THREE.PlaneGeometry(0.31, 0.403),
+      makeUiMaterial(this._makeBinSign(labelText, icon, accentHex))
     );
-    placard.position.set(0, 0.04, d / 2 + 0.012);
+    placard.position.set(0, -0.015, d / 2 + 0.004);
     g.add(placard);
 
     this.facilityGroup.add(g);
@@ -639,7 +596,7 @@ export class FactoryXR {
     // Render exactly what the CV thresholds were tuned on: no IBL, plain belt
     this.scene.environment = null;
     this.beltMesh.material = this.beltPlainMat;
-    if (this.skybox) this.skybox.visible = false;
+    this.chassis.material = this.chassisPlainMat;
 
     this.renderer.xr.enabled = false;
     this.renderer.setRenderTarget(this.overheadRT);
@@ -651,7 +608,7 @@ export class FactoryXR {
     if (this.laserLine) this.laserLine.visible = true;
     this.scene.environment = this.envMap;
     this.beltMesh.material = this.beltViewMat;
-    if (this.skybox) this.skybox.visible = true;
+    this.chassis.material = this.chassisViewMat;
 
     this.renderer.setRenderTarget(prevTarget);
     this.renderer.setViewport(this._savedViewport);
@@ -669,32 +626,36 @@ export class FactoryXR {
   }
 
   _buildVRTelemetryWall() {
-    // SCADA screen for the headset. The canvas is painted in 512x256 logical units and
-    // rasterised at 3x so text stays sharp at ~2 m in a Quest 3S.
-    this.vrWallScale = 3;
+    // Information wall for the headset. Painted in 1024x512 logical units, rasterised at 2x so
+    // text stays sharp at ~2 m in a Quest 3S.
+    this.vrWallScale = 2;
     this.vrWallCanvas = document.createElement("canvas");
-    this.vrWallCanvas.width = 512 * this.vrWallScale;
-    this.vrWallCanvas.height = 256 * this.vrWallScale;
+    this.vrWallCanvas.width = 1024 * this.vrWallScale;
+    this.vrWallCanvas.height = 512 * this.vrWallScale;
     this.vrWallCtx = this.vrWallCanvas.getContext("2d");
     this._lastVrWallUpdateTs = 0;
 
     this.vrWallTex = makeUiTexture(this.vrWallCanvas, this.renderer);
-    this._paintVRWallCanvas("QNX 8.0 // ENTER VR FOR LIVE HEADSET TELEMETRY", this.counts, false);
+    paintWithFont(this.vrWallTex, () => this._paintVRWallCanvas({}));
 
     // Just behind the air manifold (2.1 m from the operator rig), tilted toward eye level and
     // offset right so the scanner hood at X = -0.70 does not hide its left edge from the rig.
     const wall = new THREE.Group();
     wall.position.set(0.6, 1.95, -0.62);
     wall.rotation.set(0.1, -0.12, 0, "YXZ");
-    this.facilityGroup.add(wall);
+    this.headsetGroup.add(wall);
 
-    const backing = new THREE.Mesh(
-      new THREE.BoxGeometry(2.58, 1.30, 0.05),
-      new THREE.MeshStandardMaterial({ color: 0x15181f, metalness: 0.7, roughness: 0.35 })
-    );
-    backing.position.z = -0.03;
+    const frameMat = new THREE.MeshBasicMaterial({ color: 0x14252c, toneMapped: false, fog: false });
+    const backing = new THREE.Mesh(new THREE.BoxGeometry(2.54, 1.28, 0.04), frameMat);
+    backing.position.z = -0.025;
     const screen = new THREE.Mesh(new THREE.PlaneGeometry(2.50, 1.24), makeUiMaterial(this.vrWallTex));
     wall.add(backing, screen);
+    // The wall stands on the floor instead of floating
+    for (const x of [-0.55, 1.72]) {
+      const post = new THREE.Mesh(new THREE.BoxGeometry(0.05, 2.0, 0.05), frameMat);
+      post.position.set(x, 1.0, -0.76 + (x - 0.6) * 0.12);
+      this.headsetGroup.add(post);
+    }
     this.wallGroup = wall;
     this.wallScreen = screen;
     this.wallScreenMat = screen.material;
@@ -715,89 +676,107 @@ export class FactoryXR {
     this.wallLayer = null;
     this._wallLayerDirty = false;
 
-    // Tactile 3D VR Console Buttons (point & click with Meta Quest 3S triggers!)
+    // Buttons under the wall: point and pull the trigger
     const btnDefs = [
-      { id: "RESET_STATS", x: -0.34, label: "RESET COUNTERS", accent: "#ff5500" },
-      { id: "CYCLE_SPEED", x: 0.29, label: "BELT: 1.5 / 2.4 / 3.4 M/S", accent: "#2ee59d" },
-      { id: "CYCLE_STRESS", x: 0.92, label: "CPU LOAD: 0 / 4 / 12", accent: "#f5a623" },
-      { id: "CYCLE_FILTER", x: 1.55, label: "OPTICAL FILTER MODE", accent: "#66b3ff" },
+      { id: "RESET_STATS", x: -0.34, label: "Reset counters" },
+      { id: "CYCLE_SPEED", x: 0.29, label: "Belt speed" },
+      { id: "CYCLE_STRESS", x: 0.92, label: "CPU stress" },
+      { id: "CYCLE_FILTER", x: 1.55, label: "Camera filter" },
     ];
 
     for (const bd of btnDefs) {
       const c = document.createElement("canvas");
       c.width = 768;
-      c.height = 176;
+      c.height = 182;
       const ctx = c.getContext("2d");
-      ctx.scale(2, 2);
-      ctx.fillStyle = "#161a22";
-      ctx.fillRect(0, 0, 384, 88);
-      ctx.fillStyle = bd.accent;
-      ctx.fillRect(0, 0, 12, 88);
-      ctx.strokeStyle = "#465065";
-      ctx.lineWidth = 4;
-      ctx.strokeRect(2, 2, 380, 84);
-      ctx.fillStyle = "#ffffff";
-      ctx.font = "bold 22px monospace";
-      ctx.fillText(bd.label, 26, 53);
-
-      const mesh = new THREE.Mesh(
-        new THREE.PlaneGeometry(0.59, 0.14),
-        makeUiMaterial(makeUiTexture(c, this.renderer))
-      );
+      const tex = makeUiTexture(c, this.renderer);
+      paintWithFont(tex, () => {
+        ctx.clearRect(0, 0, 768, 182);
+        ctx.fillStyle = UI.action;
+        ctx.beginPath();
+        ctx.roundRect(0, 0, 768, 182, 24);
+        ctx.fill();
+        ctx.fillStyle = "#ffffff";
+        ctx.font = `600 84px ${UI_FONT}`;
+        ctx.textAlign = "center";
+        ctx.fillText(bd.label, 384, 119);
+      });
+      const mat = makeUiMaterial(tex);
+      mat.transparent = true;
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.57, 0.135), mat);
       mesh.position.set(bd.x, 1.2, -0.6);
       mesh.rotation.set(-0.15, -0.12, 0, "YXZ");
       mesh.userData.vrAction = bd.id;
-      this.facilityGroup.add(mesh);
+      this.headsetGroup.add(mesh);
       this.vrInteractiveButtons.push(mesh);
     }
   }
 
-  _paintVRWallCanvas(statusText, counts, includeCanvases = true) {
+  /** info: { online, hits, total, worst, window, belt, stress, counts } as shown on the page */
+  _paintVRWallCanvas(info) {
     const ctx = this.vrWallCtx;
     const S = this.vrWallScale;
     ctx.setTransform(S, 0, 0, S, 0, 0);
     ctx.imageSmoothingQuality = "high";
+    const text = (str, x, y, size, color = UI.ink, weight = 500, align = "left") => {
+      ctx.font = `${weight} ${size}px ${UI_FONT}`;
+      ctx.fillStyle = color;
+      ctx.textAlign = align;
+      ctx.fillText(str, x, y);
+    };
 
-    ctx.fillStyle = "#0e1118";
-    ctx.fillRect(0, 0, 512, 256);
+    ctx.fillStyle = UI.panel;
+    ctx.fillRect(0, 0, 1024, 512);
 
-    ctx.fillStyle = "#ff5500";
-    ctx.fillRect(0, 0, 512, 4);
+    // Result
+    const total = info.total || 0;
+    const hits = total ? String(info.hits) : "\u2013";
+    text(hits, 32, 96, 88, UI.ink, 600);
+    const hitsW = ctx.measureText(hits).width;
+    if (total) text(`of ${total}`, 32 + hitsW + 16, 96, 88, UI.ink2, 400);
+    text("valves opened on time", 32, 134, 28, UI.ink2);
 
-    ctx.fillStyle = "#ffffff";
-    ctx.font = "bold 15px monospace";
-    ctx.fillText("QNX 8.0 // OPTISORT XR TELEMETRY", 12, 23);
-    ctx.fillStyle = "#c9d1de";
-    ctx.font = "12px monospace";
-    ctx.fillText(statusText.slice(0, 66), 12, 41);
+    const rows = [
+      ["Allowed window", info.window || "\u2013", UI.ink],
+      ["Worst lateness", info.worst || "\u2013", total && info.hits < total ? UI.late : UI.ink],
+      ["Belt speed", info.belt || "\u2013", UI.ink],
+      ["CPU stress", info.stress || "\u2013", UI.ink],
+    ];
+    rows.forEach(([k, v, color], i) => {
+      const y = 182 + i * 38;
+      text(k, 32, y, 25, UI.ink2);
+      text(v, 416, y, 25, color, 600, "right");
+      if (i < rows.length - 1) {
+        ctx.fillStyle = UI.line;
+        ctx.fillRect(32, y + 11, 384, 1.5);
+      }
+    });
 
-    ctx.strokeStyle = "#3a4252";
-    ctx.lineWidth = 1;
-    ctx.strokeRect(11.5, 49.5, 236, 148);
-    ctx.strokeRect(259.5, 49.5, 242, 148);
+    // Chutes, with the same symbols as the bins
+    const c = info.counts || this.counts;
+    const chutes = [
+      ["metal", c.metal, STREAMS[1]],
+      ["plastic", c.plastic, STREAMS[2]],
+      ["hazard", c.hazard, STREAMS[3]],
+      ["reject", c.missed, STREAMS.reject],
+    ];
+    chutes.forEach(([icon, n, color], i) => {
+      const x = 32 + i * 98;
+      ctx.fillStyle = hex(color);
+      ctx.beginPath();
+      ctx.roundRect(x, 340, 90, 90, 8);
+      ctx.fill();
+      drawWasteIcon(ctx, icon, x + 13, 353, 64, icon === "hazard" ? UI.ink : "#ffffff", 3.6);
+      text(String(n), x + 45, 478, 42, UI.ink, 600, "center");
+    });
 
-    if (includeCanvases && this.cvOutputCanvas && this.scopeCanvas) {
-      ctx.drawImage(this.cvOutputCanvas, 12, 50, 235, 147);
-      ctx.drawImage(this.scopeCanvas, 260, 50, 241, 147);
-    } else {
-      ctx.fillStyle = "#151a24";
-      ctx.fillRect(12, 50, 235, 147);
-      ctx.fillRect(260, 50, 241, 147);
-      ctx.fillStyle = "#9aa4b6";
-      ctx.font = "12px monospace";
-      ctx.fillText("OPTICAL SENSOR FEED", 58, 128);
-      ctx.fillText("KERNEL JITTER SCOPE", 314, 128);
-    }
-
-    ctx.font = "bold 13px monospace";
-    ctx.fillStyle = "#7cc0ff";
-    ctx.fillText(`01 METAL: ${counts.metal}`, 12, 230);
-    ctx.fillStyle = "#3ff2a8";
-    ctx.fillText(`02 POLYMER: ${counts.plastic}`, 135, 230);
-    ctx.fillStyle = "#ff7a33";
-    ctx.fillText(`03 LI-ION: ${counts.hazard}`, 268, 230);
-    ctx.fillStyle = "#ff5566";
-    ctx.fillText(`REJECT: ${counts.missed}`, 400, 230);
+    // Lateness chart and camera
+    text(info.online === false ? "QNX 8.0 target is offline" : "Lateness of each valve opening", 456, 48, 28, UI.ink, 600);
+    ctx.drawImage(this.scopeCanvas, 456, 62, 536, 198);
+    text("Optical sensor", 456, 304, 28, UI.ink, 600);
+    ctx.drawImage(this.cvOutputCanvas, 456, 320, 260, 162.5);
+    text("Decisions made", 740, 350, 25, UI.ink2);
+    text(info.vision === "QNX" ? "by QNX vision" : "by the browser", 740, 382, 25, UI.ink, 600);
 
     if (this.wallLayer) this._wallLayerDirty = true;
     else this.vrWallTex.needsUpdate = true;
@@ -867,12 +846,12 @@ export class FactoryXR {
     this._wallLayerDirty = false;
   }
 
-  updateVRWallOverlay(statusText, counts) {
+  updateVRWallOverlay(info) {
     if (!this.renderer.xr.isPresenting) return;
     const now = performance.now();
     if (now - this._lastVrWallUpdateTs < 200) return;
     this._lastVrWallUpdateTs = now;
-    this._paintVRWallCanvas(statusText, counts, true);
+    this._paintVRWallCanvas(info);
   }
 
   _initXRControllers() {
@@ -882,7 +861,7 @@ export class FactoryXR {
     for (let i = 0; i < 2; i++) {
       const ctrl = this.renderer.xr.getController(i);
 
-      // Sleek physical wand housing + precision orange laser pointer ray
+      // Sleek physical wand housing + laser pointer ray
       const handle = new THREE.Mesh(
         new THREE.CylinderGeometry(0.016, 0.022, 0.13, 12),
         new THREE.MeshStandardMaterial({ color: 0x222730, metalness: 0.6, roughness: 0.35 })
@@ -897,7 +876,7 @@ export class FactoryXR {
       ]);
       const rayLine = new THREE.Line(
         lineGeo,
-        new THREE.LineBasicMaterial({ color: 0xff5500 })
+        new THREE.LineBasicMaterial({ color: 0x0d5c75 })
       );
       ctrl.add(rayLine);
 
@@ -927,6 +906,7 @@ export class FactoryXR {
 
     // Attach camera to xrRig ONLY while presenting in VR so desktop OrbitControls stay unaffected
     this.renderer.xr.addEventListener("sessionstart", () => {
+      this._setImmersive(true);
       this.xrRig.add(this.camera);
       this._setupWallLayer();
     });
@@ -937,9 +917,9 @@ export class FactoryXR {
         this.vrWallTex.needsUpdate = true;
       }
       this.scene.add(this.camera);
-      this.camera.position.set(0.18, 2.05, 2.55);
-      this.controls.target.set(0.15, 0.82, 0.05);
-      this.controls.update();
+      this._setImmersive(false);
+      this._userOrbited = false;
+      this._onResize();
     });
   }
 
@@ -1186,7 +1166,7 @@ export class FactoryXR {
 
     const beacon = this.nozzleBeacons[nozzleId];
     if (beacon) {
-      beacon.mesh.material.color.setHex(hit ? 0x2ee59d : 0xff3344);
+      beacon.mesh.material.color.setHex(hit ? 0xffffff : 0xc3161c);
       beacon.resetAt = performance.now() + 250;
     }
 
@@ -1194,7 +1174,7 @@ export class FactoryXR {
   }
 
   _spawnAirBlast(nozzleX, nozzleId) {
-    const color = nozzleId === 1 ? 0x66b3ff : nozzleId === 2 ? 0x2ee59d : 0xff5500;
+    const color = STREAMS[nozzleId] ?? STREAMS.reject;
     const cone = new THREE.Mesh(
       new THREE.ConeGeometry(0.075, 0.48, 12, 1, true),
       new THREE.MeshBasicMaterial({
@@ -1214,7 +1194,7 @@ export class FactoryXR {
     const dt = Math.min(this.clock.getDelta(), 0.05);
 
     for (const d of this.drums) {
-      d.rotation.z -= (this.beltSpeed / 0.085) * dt;
+      d.rotation.y -= (this.beltSpeed / 0.085) * dt; // the cylinder's own axis
     }
 
     // Belt top face maps U along X: one texture repeat spans 3.74 / repeat.x metres
@@ -1303,5 +1283,6 @@ export class FactoryXR {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
+    if (!this._userOrbited) this._frameLine();
   }
 }

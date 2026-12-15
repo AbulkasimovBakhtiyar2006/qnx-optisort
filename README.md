@@ -14,7 +14,7 @@
 |---|---|
 | Actuator thread (SCHED_FIFO 63) woken by kernel timer pulses, vision on camera frames, TCP link to the bridge, optional GPIO / camera code | Python bridge (`server/bridge_server.py`), web dashboard and WebXR digital twin (`web/`), trace converter, tests |
 
-![OptiSort dashboard connected to QNX 8.0 in QEMU: the 3D sorting line on the left, valve firings against the 5.8 ms deadline on the right](./docs/images/dashboard.jpg)
+![OptiSort dashboard connected to QNX 8.0 in QEMU: the 3D sorting line with a count under each chute, the on-time result beside it, and the lateness of every valve opening against the 5.8 ms deadline below](./docs/images/dashboard.jpg)
 
 *The dashboard connected to QNX 8.0 in QEMU. In QEMU some firings do miss the window: in runs of 60 ejections we saw 55 to 60 on time, and the result varies between runs.*
 

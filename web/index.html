@@ -6,7 +6,8 @@
   <title>OptiSort — Real-Time Conveyor Sorting on QNX 8.0</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Semi+Condensed:wght@500;600&display=swap" rel="stylesheet" />
+  <meta name="color-scheme" content="light" />
   <link rel="stylesheet" href="./css/style.css" />
   <script type="importmap">
     {
@@ -18,236 +19,198 @@
   </script>
 </head>
 <body>
-  <div class="app-shell">
-    <!-- TOP HEADER -->
-    <header class="topbar">
-      <div class="topbar-brand">
-        <span class="logo-badge">QNX 8.0</span>
-        <div class="brand-text">
-          <h1>OptiSort</h1>
-          <span class="brand-sub">Belt at 2.4 m/s &middot; each air valve has a &plusmn;5.8 ms window &middot; a late valve sends a lithium-ion battery into the plastic stream</span>
+  <header class="masthead">
+    <div class="brand">
+      <h1>OptiSort</h1>
+      <p>Real-time waste sorting on QNX 8.0</p>
+    </div>
+    <div class="links-status">
+      <span id="badge-qnx8" class="status warn" title="TCP 127.0.0.1:9100"><span id="badge-qnx8-text">QNX 8.0 :9100 Standby</span></span>
+      <span id="badge-posix" class="status" title="TCP 127.0.0.1:9101"><span id="badge-posix-text">Host dev build :9101</span></span>
+    </div>
+    <nav class="masthead-actions">
+      <a href="/codelab/" target="_blank" rel="noopener" class="btn btn-quiet">Codelab</a>
+      <button id="btn-enter-vr" class="btn btn-primary">Enter VR (Quest 3S)</button>
+    </nav>
+  </header>
+
+  <main>
+    <!-- The sorting line stands directly on the page; the result sits beside it -->
+    <section class="line" aria-label="Sorting line">
+      <div class="stage">
+        <div class="stage-bar">
+          <div class="btn-row">
+            <button id="btn-pause" class="btn">Pause belt</button>
+            <button id="btn-reset-stats" class="btn btn-quiet">Reset counters</button>
+          </div>
+        </div>
+        <div id="xr-viewport" class="xr-viewport"></div>
+        <!-- Placed under each 3D hopper by benchmark_ui.js; falls back to a plain row -->
+        <dl id="chutes" class="chutes">
+          <div class="chute chute-metal" data-chute="1"><dt>1 Metal</dt><dd id="count-metal">0</dd></div>
+          <div class="chute chute-plastic" data-chute="2"><dt>2 Plastic</dt><dd id="count-plastic">0</dd></div>
+          <div class="chute chute-hazard" data-chute="3"><dt>3 Li-ion</dt><dd id="count-hazard">0</dd></div>
+          <div class="chute chute-missed" data-chute="4"><dt id="label-missed">Reject bin</dt><dd id="count-missed">0</dd></div>
+        </dl>
+      </div>
+
+      <div class="panel result">
+        <h2>Actuator Deadline Monitor</h2>
+
+        <div id="hero-metric" class="verdict">
+          <div class="verdict-value" id="stat-qnx-ontime">&ndash;</div>
+          <p class="verdict-label">valves opened on time</p>
+        </div>
+
+        <dl class="facts">
+          <div><dt>Allowed window</dt><dd id="stat-qnx-window">&plusmn;5.8 ms</dd></div>
+          <div><dt>Median lateness</dt><dd id="stat-qnx-median">&ndash;</dd></div>
+          <div><dt>Worst lateness</dt><dd id="stat-qnx-max">&ndash;</dd></div>
+        </dl>
+
+        <div id="offline-card" class="offline">
+          <strong>The QNX 8.0 target is offline</strong>
+          <p>Boot it in QEMU, then deploy the controller:</p>
+          <code>./scripts/run_qnx8_qemu.sh</code>
+          <code>./scripts/deploy_to_qnx8.sh</code>
+          <p>Until then a host dev build keeps the belt moving. It is not QNX, so nothing is timed.</p>
+        </div>
+
+        <div class="controls">
+          <div class="field">
+            <label for="slider-belt-speed">Belt speed</label>
+            <output id="val-belt-speed" for="slider-belt-speed">2.4 m/s</output>
+            <input type="range" id="slider-belt-speed" min="15" max="34" step="1" value="24" />
+          </div>
+          <div class="field">
+            <label for="slider-stress">Background CPU Stress</label>
+            <output id="val-stress" for="slider-stress">4 threads</output>
+            <input type="range" id="slider-stress" min="0" max="16" step="1" value="4" />
+          </div>
+        </div>
+
+        <p id="active-os-banner" class="os-line">Connecting to controller...</p>
+      </div>
+    </section>
+
+    <section class="panel timing" aria-label="Valve timing">
+      <div id="deadline-charts" class="charts">
+        <figure>
+          <figcaption><h2>Lateness of each valve opening</h2><p>A bar above the line missed its object.</p></figcaption>
+          <div id="chart-timeline" class="echart"></div>
+        </figure>
+        <figure>
+          <figcaption><h2>Distribution</h2><p>Openings per millisecond of lateness.</p></figcaption>
+          <div id="chart-hist" class="echart"></div>
+        </figure>
+      </div>
+      <!-- Canvas oscilloscope: always drawn for the VR wall; shown here only if ECharts failed to load -->
+      <div id="scope-fallback" class="screen hidden">
+        <canvas id="jitter-scope-canvas" width="1072" height="396"></canvas>
+      </div>
+    </section>
+
+    <section class="work">
+      <div class="panel sensor">
+        <div class="panel-head">
+          <h2>Optical Sensor</h2>
+          <span id="cv-fps-label" class="note">60 FPS</span>
+          <button id="btn-toggle-webcam" class="btn btn-small">Webcam: Off</button>
+        </div>
+
+        <div class="screen cv-box">
+          <canvas id="cv-output-canvas" width="512" height="320"></canvas>
+          <video id="webcam-video" autoplay playsinline muted style="display:none;"></video>
+          <canvas id="overhead-raw-canvas" width="160" height="100" style="display:none;"></canvas>
+        </div>
+        <p id="cv-source-pill" class="note">Overhead camera, pixels only</p>
+
+        <div class="sensor-options">
+          <div class="choice">
+            <span class="choice-label" id="lbl-vision">Decisions made by</span>
+            <div class="segments" role="group" aria-labelledby="lbl-vision">
+              <button id="btn-vision-browser" class="segment active" aria-pressed="true" title="Classify in this browser, send SCHEDULE_SORT to QNX">Browser CV</button>
+              <button id="btn-vision-qnx" class="segment" aria-pressed="false" title="Stream raw frames to QNX: classify, schedule and fire on the target">QNX vision</button>
+            </div>
+          </div>
+          <div class="choice">
+            <span class="choice-label" id="lbl-filter">Image filter</span>
+            <div class="segments" role="group" aria-labelledby="lbl-filter">
+              <button class="segment filter-btn active" aria-pressed="true" data-filter="RAW_HUD">RGB</button>
+              <button class="segment filter-btn" aria-pressed="false" data-filter="SPECULAR_METAL">Specular</button>
+              <button class="segment filter-btn" aria-pressed="false" data-filter="SOBEL_CONTOUR">Sobel</button>
+              <button class="segment filter-btn" aria-pressed="false" data-filter="SPECTRAL_HSV">Spectral</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="slider-noise">Sensor noise</label>
+            <output id="val-noise" for="slider-noise">0%</output>
+            <input type="range" id="slider-noise" min="0" max="28" value="0" />
+          </div>
+          <div class="field">
+            <label for="slider-exposure">Illumination</label>
+            <output id="val-exposure" for="slider-exposure">100%</output>
+            <input type="range" id="slider-exposure" min="65" max="140" value="100" />
+          </div>
         </div>
       </div>
 
-      <div class="topbar-status">
-        <div id="badge-qnx8" class="status-pill warn" title="TCP 127.0.0.1:9100">
-          <span class="status-dot"></span>
-          <span id="badge-qnx8-text">QNX 8.0 :9100 Standby</span>
+      <div class="logs">
+        <div class="panel">
+          <h2>Valve openings</h2>
+          <div class="log">
+            <div class="log-row log-head"><span>Result</span><span>Item</span><span>Material</span><span>Chute</span><span>Lateness</span></div>
+            <div id="pulse-log" class="log-body" tabindex="0" aria-label="Valve openings log"></div>
+          </div>
         </div>
-        <div id="badge-posix" class="status-pill" title="TCP 127.0.0.1:9101">
-          <span class="status-dot"></span>
-          <span id="badge-posix-text">Host dev build :9101</span>
+        <div class="panel">
+          <h2>Camera decisions</h2>
+          <div class="log">
+            <div class="log-row log-head"><span>Decided by</span><span>Item</span><span>Material</span><span>Chute</span><span>Opens in</span></div>
+            <div id="cv-detection-log" class="log-body" tabindex="0" aria-label="Camera decisions log"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="system">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Kernel trace</h2>
+          <span id="trace-state" class="note">idle</span>
+        </div>
+        <p class="lead">Records what ran on each CPU around every actuator wake-up, with tracelogger on the target.</p>
+        <dl class="facts">
+          <div><dt>Actuator wake-ups</dt><dd id="trace-wakeups">&ndash;</dd></div>
+          <div><dt>READY to RUNNING, median</dt><dd id="trace-lat-med">&ndash;</dd></div>
+          <div><dt>READY to RUNNING, max</dt><dd id="trace-lat-max">&ndash;</dd></div>
+          <div><dt>Preempted our stress threads</dt><dd id="trace-preempt">&ndash;</dd></div>
+        </dl>
+        <div class="btn-row">
+          <button id="btn-trace" class="btn">Capture 2 s trace</button>
+          <button id="btn-trace-open" class="btn btn-quiet" disabled>Open in Perfetto</button>
+          <a id="trace-download" class="btn btn-quiet hidden" href="#" download>Download JSON</a>
         </div>
       </div>
 
-      <div class="topbar-actions">
-        <a href="/codelab/" target="_blank" class="btn btn-secondary">Codelab</a>
-        <button id="btn-enter-vr" class="btn btn-primary">Enter VR (Quest 3S)</button>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>QNX target I/O</h2>
+          <span id="io-gpio-tag" class="note">GPIO: offline</span>
+        </div>
+        <p class="lead">Physical devices need a Raspberry Pi 4/5 with the QNX 8.0 quick start image. On QEMU they stay offline.</p>
+        <dl class="facts facts-wide">
+          <div><dt>QNX vision</dt><dd id="io-vision">&ndash;</dd></div>
+          <div><dt>Camera on target</dt><dd id="io-camera">&ndash;</dd></div>
+          <div><dt>Valves (GPIO)</dt><dd id="io-valves">&ndash;</dd></div>
+          <div><dt>Diverter servo</dt><dd id="io-servo">&ndash;</dd></div>
+          <div><dt>Presence sensor</dt><dd id="io-presence">&ndash;</dd></div>
+          <div><dt>HC-SR04 distance</dt><dd id="io-distance">&ndash;</dd></div>
+          <div><dt>SoC temperature</dt><dd id="io-thermal">&ndash;</dd></div>
+        </dl>
       </div>
-    </header>
-
-    <!-- MAIN RESPONSIVE WORKSPACE -->
-    <main class="workspace">
-      <!-- PRIMARY STAGE: 3D CONVEYOR + KERNEL CONTROLS + CHUTE METRICS -->
-      <section class="stage-column">
-        <div class="card stage-card">
-          <div class="stage-toolbar">
-            <div class="segmented-control" role="status" aria-label="Actuator controller target">
-              <span id="target-pill" class="target-status">Controller: waiting for QNX 8.0 target</span>
-            </div>
-
-            <div class="stage-toolbar-right">
-              <button id="btn-pause" class="btn btn-secondary">Pause belt</button>
-              <button id="btn-reset-stats" class="btn btn-ghost">Reset counters</button>
-            </div>
-          </div>
-
-          <div id="xr-viewport" class="xr-viewport"></div>
-
-          <div class="stage-sliders">
-            <div class="field">
-              <div class="field-header">
-                <label for="slider-stress">Background CPU Stress</label>
-                <span id="val-stress" class="field-val">4 Threads</span>
-              </div>
-              <input type="range" id="slider-stress" min="0" max="16" step="1" value="4" />
-            </div>
-
-            <div class="field">
-              <div class="field-header">
-                <label for="slider-belt-speed">Belt Speed &amp; Window</label>
-                <span id="val-belt-speed" class="field-val">2.4 m/s (&plusmn;5.8 ms)</span>
-              </div>
-              <input type="range" id="slider-belt-speed" min="15" max="34" step="1" value="24" />
-            </div>
-          </div>
-        </div>
-
-        <!-- 4 SORTING CHUTE KPI CARDS -->
-        <div class="kpi-grid">
-          <div class="card kpi-card kpi-metal">
-            <span class="kpi-label">Chute 01 &middot; Metal</span>
-            <strong id="count-metal" class="kpi-value">0</strong>
-          </div>
-          <div class="card kpi-card kpi-plastic">
-            <span class="kpi-label">Chute 02 &middot; Plastic</span>
-            <strong id="count-plastic" class="kpi-value">0</strong>
-          </div>
-          <div class="card kpi-card kpi-hazard">
-            <span class="kpi-label">Chute 03 &middot; Li-Ion</span>
-            <strong id="count-hazard" class="kpi-value">0</strong>
-          </div>
-          <div class="card kpi-card kpi-missed">
-            <span id="label-missed" class="kpi-label">Reject bin</span>
-            <strong id="count-missed" class="kpi-value">0</strong>
-          </div>
-        </div>
-
-        <!-- CARD 2: PIXEL-ONLY MACHINE VISION -->
-        <div class="card sensor-card">
-          <div class="card-header">
-            <h2>Optical Sensor</h2>
-            <div class="card-header-right">
-              <div class="segmented-control" role="group" aria-label="Where the vision runs">
-                <button id="btn-vision-browser" class="seg-btn active-posix" title="Classify in this browser, send SCHEDULE_SORT to QNX">Browser CV</button>
-                <button id="btn-vision-qnx" class="seg-btn" title="Stream raw frames to QNX: classify, schedule and fire on the target">QNX vision</button>
-              </div>
-              <span id="cv-fps-label" class="meta-tag">60 FPS</span>
-              <button id="btn-toggle-webcam" class="btn btn-sm">Webcam: Off</button>
-            </div>
-          </div>
-
-          <div class="canvas-box cv-box">
-            <canvas id="cv-output-canvas" width="512" height="320"></canvas>
-            <video id="webcam-video" autoplay playsinline muted style="display:none;"></video>
-            <canvas id="overhead-raw-canvas" width="160" height="100" style="display:none;"></canvas>
-            <span id="cv-source-pill" class="canvas-badge">Overhead camera &middot; pixels only</span>
-          </div>
-
-          <div class="filter-tabs" role="tablist">
-            <button class="filter-btn active" data-filter="RAW_HUD">RGB</button>
-            <button class="filter-btn" data-filter="SPECULAR_METAL">Specular</button>
-            <button class="filter-btn" data-filter="SOBEL_CONTOUR">Sobel</button>
-            <button class="filter-btn" data-filter="SPECTRAL_HSV">Spectral</button>
-          </div>
-
-          <details class="log-drawer">
-            <summary>Sensor Calibration &amp; Detection Log</summary>
-            <div class="drawer-body">
-              <div class="field">
-                <div class="field-header">
-                  <label for="slider-noise">Optical Sensor Noise</label>
-                  <span id="val-noise" class="field-val">0%</span>
-                </div>
-                <input type="range" id="slider-noise" min="0" max="28" value="0" />
-              </div>
-
-              <div class="field">
-                <div class="field-header">
-                  <label for="slider-exposure">Illumination Gain</label>
-                  <span id="val-exposure" class="field-val">100%</span>
-                </div>
-                <input type="range" id="slider-exposure" min="65" max="140" value="100" />
-              </div>
-
-              <div class="log-section">
-                <div class="drawer-caption">Optical Trigger Log</div>
-                <div id="cv-detection-log" class="log-list">
-                  <div class="log-empty">Waiting for conveyor triggers...</div>
-                </div>
-              </div>
-            </div>
-          </details>
-        </div>
-
-        <div class="io-grid">
-          <!-- CARD: PHYSICAL I/O ON THE QNX TARGET -->
-          <div class="card">
-            <div class="card-header">
-              <h2>QNX target I/O</h2>
-              <span id="io-gpio-tag" class="meta-tag">GPIO: offline</span>
-            </div>
-            <dl class="kv-list">
-              <div class="kv-row"><dt>Valves (GPIO)</dt><dd id="io-valves">&ndash;</dd></div>
-              <div class="kv-row"><dt>Diverter servo</dt><dd id="io-servo">&ndash;</dd></div>
-              <div class="kv-row"><dt>Presence sensor</dt><dd id="io-presence">&ndash;</dd></div>
-              <div class="kv-row"><dt>HC-SR04 distance</dt><dd id="io-distance">&ndash;</dd></div>
-              <div class="kv-row"><dt>SoC temperature</dt><dd id="io-thermal">&ndash;</dd></div>
-              <div class="kv-row"><dt>Camera on target</dt><dd id="io-camera">&ndash;</dd></div>
-              <div class="kv-row"><dt>QNX vision</dt><dd id="io-vision">&ndash;</dd></div>
-            </dl>
-            <p class="card-note">Raspberry Pi 4/5 with the QNX 8.0 quick start image: <code>/dev/gpio/msg</code>, <code>/dev/thermal</code>. On QEMU these stay offline.</p>
-          </div>
-
-          <!-- CARD: KERNEL TRACE -> PERFETTO -->
-          <div class="card">
-            <div class="card-header">
-              <h2>Kernel trace</h2>
-              <span id="trace-state" class="meta-tag">idle</span>
-            </div>
-            <dl class="kv-list">
-              <div class="kv-row"><dt>Actuator wake-ups</dt><dd id="trace-wakeups">&ndash;</dd></div>
-              <div class="kv-row"><dt>READY &rarr; RUNNING (median)</dt><dd id="trace-lat-med">&ndash;</dd></div>
-              <div class="kv-row"><dt>READY &rarr; RUNNING (max)</dt><dd id="trace-lat-max">&ndash;</dd></div>
-              <div class="kv-row"><dt>Preempted our stress threads</dt><dd id="trace-preempt">&ndash;</dd></div>
-            </dl>
-            <div class="trace-actions">
-              <button id="btn-trace" class="btn btn-secondary">Capture 2 s trace</button>
-              <button id="btn-trace-open" class="btn btn-ghost" disabled>Open in Perfetto</button>
-              <a id="trace-download" class="btn btn-ghost hidden" href="#" download>Download JSON</a>
-            </div>
-            <p class="card-note">tracelogger on the target &rarr; traceprinter &rarr; per-CPU and per-thread timeline of our controller.</p>
-          </div>
-        </div>
-      </section>
-
-      <!-- INSPECTOR SIDEBAR: BENCHMARK + OPTICAL CAMERA -->
-      <aside class="inspector-column">
-        <!-- CARD 1: KERNEL JITTER BENCHMARK -->
-        <div class="card">
-          <div class="card-header">
-            <h2>Actuator Deadline Monitor</h2>
-            <span class="meta-tag">our code on QNX 8.0</span>
-          </div>
-
-          <div id="hero-metric" class="hero-metric">
-            <div class="hero-label">Valve firings on time</div>
-            <div class="hero-value" id="stat-qnx-ontime">&ndash;</div>
-            <div class="hero-sub">
-              worst lateness <strong id="stat-qnx-max">&ndash;</strong>
-              &middot; window <strong id="stat-qnx-window">&plusmn;5.8 ms</strong>
-            </div>
-            <div id="active-os-banner" class="hero-os">Connecting to controller...</div>
-          </div>
-
-          <div id="offline-card" class="offline-card">
-            <strong>QNX 8.0 target is offline.</strong>
-            Boot it in QEMU and deploy the controller:
-            <code>./scripts/run_qnx8_qemu.sh</code>
-            <code>./scripts/deploy_to_qnx8.sh</code>
-            <span class="offline-note">Until then a host dev build keeps the belt moving. It is not QNX, so nothing is timed.</span>
-          </div>
-
-          <div id="deadline-charts" class="chart-stack">
-            <div id="chart-timeline" class="echart"></div>
-            <div id="chart-hist" class="echart echart-sm"></div>
-          </div>
-          <!-- Canvas oscilloscope: still drawn for the VR wall; shown here only if ECharts failed to load -->
-          <div id="scope-fallback" class="canvas-box hidden">
-            <canvas id="jitter-scope-canvas" width="460" height="170"></canvas>
-          </div>
-
-          <details class="log-drawer" open>
-            <summary>Valve firing log</summary>
-            <div id="pulse-log" class="log-list">
-              <div class="log-empty">Waiting for conveyor triggers...</div>
-            </div>
-          </details>
-        </div>
-
-      </aside>
-    </main>
-  </div>
+    </section>
+  </main>
 
   <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
   <script type="module" src="./js/benchmark_ui.js"></script>

@@ -1,38 +1,31 @@
 /**
- * QNX // OPTISORT XR — Actuator deadline charts (Apache ECharts).
+ * OptiSort: actuator deadline charts (Apache ECharts).
  *
- *   timeline:  every valve firing of our actuator thread on QNX, lateness in ms,
- *              green band = the belt's deadline window, dashed red line = the deadline
- *   histogram: where the firings land inside the window (and how many are late)
+ *   timeline:  one bar per valve opening of our actuator thread on QNX, height = lateness in ms,
+ *              with the belt's deadline window as a line. Grey is on time, red is late.
+ *   histogram: how many openings fell into each millisecond of the window, and how many were late.
  *
  * Uses the global `echarts` (classic <script> from the CDN). If it is missing the caller keeps
  * the old canvas oscilloscope.
  */
 
 const C = {
-  text: "#a1a1aa",
-  muted: "#71717a",
-  grid: "rgba(255,255,255,0.06)",
-  axis: "rgba(255,255,255,0.14)",
-  ok: "#10b981",
-  okBand: "rgba(16,185,129,0.07)",
-  late: "#ef4444",
-  metal: "#60a5fa",
-  plastic: "#34d399",
-  hazard: "#f59e0b",
-  line: "rgba(161,161,170,0.35)",
-  tooltipBg: "rgba(18,18,21,0.96)",
+  ink: "#14252c",
+  ink2: "#4b5e66",
+  grid: "#dce3e5",
+  axis: "#9fb0b6",
+  normal: "#7d929b",
+  late: "#c3161c",
 };
-const MONO = "JetBrains Mono, SF Mono, Menlo, monospace";
+const FONT = "Barlow, Helvetica Neue, Arial, sans-serif";
 const MAX_POINTS = 120;
-
-function matColor(m) {
-  return m === "METAL" ? C.metal : m === "HAZARD" ? C.hazard : C.plastic;
-}
+const MATERIAL = { METAL: "Metal", PLASTIC: "Plastic", HAZARD: "Li-ion" };
 
 function fmtMs(ms) {
-  return ms < 1 ? `${(ms * 1000).toFixed(0)} μs` : `${ms.toFixed(2)} ms`;
+  return ms < 1 ? `${(ms * 1000).toFixed(0)} \u00B5s` : `${ms.toFixed(ms < 100 ? 2 : 0)} ms`;
 }
+
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 export class DeadlineCharts {
   static available() {
@@ -40,12 +33,13 @@ export class DeadlineCharts {
   }
 
   constructor(timelineEl, histEl) {
-    this.tl = window.echarts.init(timelineEl, null, { renderer: "canvas" });
-    this.hist = window.echarts.init(histEl, null, { renderer: "canvas" });
+    this.tl = window.echarts.init(timelineEl, null, { renderer: "svg" });
+    this.hist = window.echarts.init(histEl, null, { renderer: "svg" });
     this.firings = [];
     this.deadlineMs = 5.8;
     this._pending = false;
     this._initOptions();
+    this._render();
     const ro = new ResizeObserver(() => {
       this.tl.resize();
       this.hist.resize();
@@ -54,78 +48,78 @@ export class DeadlineCharts {
     ro.observe(histEl);
   }
 
-  _baseAxis() {
-    return {
-      axisLine: { lineStyle: { color: C.axis } },
-      axisTick: { show: false },
-      axisLabel: { color: C.muted, fontFamily: MONO, fontSize: 10.5 },
-      splitLine: { lineStyle: { color: C.grid } },
-      nameTextStyle: { color: C.muted, fontFamily: MONO, fontSize: 10.5 },
-    };
-  }
-
   _initOptions() {
-    const tooltip = {
-      backgroundColor: C.tooltipBg,
-      borderColor: C.axis,
-      textStyle: { color: "#f4f4f5", fontFamily: MONO, fontSize: 11.5 },
+    const axis = {
+      axisLine: { show: false },
+      axisTick: { show: false },
+      axisLabel: { color: C.ink2, fontFamily: FONT, fontSize: 13 },
+      splitLine: { lineStyle: { color: C.grid } },
+      nameTextStyle: { color: C.ink2, fontFamily: FONT, fontSize: 13 },
     };
-    this.tl.setOption({
+    const category = {
+      ...axis,
+      type: "category",
+      data: [],
+      axisLine: { show: true, lineStyle: { color: C.axis } },
+      splitLine: { show: false },
+    };
+    const base = {
       backgroundColor: "transparent",
-      animationDurationUpdate: 250,
-      textStyle: { fontFamily: MONO },
-      grid: { left: 44, right: 14, top: 26, bottom: 26 },
+      animationDuration: 200,
+      animationDurationUpdate: 200,
+      textStyle: { fontFamily: FONT },
+    };
+    const tooltip = {
+      trigger: "axis",
+      axisPointer: { type: "shadow", shadowStyle: { color: "rgba(20,37,44,0.06)" } },
+      backgroundColor: C.ink,
+      borderWidth: 0,
+      textStyle: { color: "#fff", fontFamily: FONT, fontSize: 14 },
+    };
+
+    this.tl.setOption({
+      ...base,
+      grid: { left: 52, right: 72, top: 22, bottom: 28 },
       tooltip: {
         ...tooltip,
-        trigger: "item",
-        formatter: (p) => {
-          const f = p.data && p.data.f;
+        formatter: (ps) => {
+          const f = ps[0] && ps[0].data && ps[0].data.f;
           if (!f) return "";
-          const verdict = f.hit
-            ? `<span style="color:${C.ok}">✓ on time</span>`
-            : `<span style="color:${C.late}">✗ late</span>`;
+          const by = f.origin === "QNX_VISION" ? "QNX vision" : f.origin === "GPIO_SENSOR" ? "the presence sensor" : "the browser";
           return (
-            `${verdict} &nbsp;#${f.itemId}<br/>` +
-            `<span style="color:${matColor(f.material)}">${f.material}</span> → chute 0${f.nozzle}<br/>` +
-            `lateness <b>${fmtMs(f.ms)}</b> of ${this.deadlineMs.toFixed(1)} ms<br/>` +
-            `<span style="color:${C.muted}">${f.origin === "QNX_VISION" ? "decided by QNX vision" : f.origin === "GPIO_SENSOR" ? "PIR / beam gate" : "decided in browser"}</span>`
+            `<b>${fmtMs(f.ms)}, ${f.hit ? "on time" : "late"}</b><br/>` +
+            `${esc(MATERIAL[f.material] || f.material)} #${esc(f.itemId)}, chute ${esc(f.nozzle)}<br/>` +
+            `Decided by ${by}`
           );
         },
       },
-      xAxis: { ...this._baseAxis(), type: "value", name: "valve firing #", nameLocation: "middle", nameGap: 18, minInterval: 1, splitLine: { show: false } },
-      yAxis: { ...this._baseAxis(), type: "value", name: "lateness, ms", nameGap: 10, min: 0 },
+      xAxis: { ...category, axisLabel: { ...axis.axisLabel, hideOverlap: true, interval: (i, v) => v === "1" || Number(v) % 5 === 0 } },
+      yAxis: { ...axis, type: "value", min: 0, axisLabel: { ...axis.axisLabel, formatter: "{value} ms" } },
       series: [
         {
-          name: "trend",
-          type: "line",
-          showSymbol: false,
-          silent: true,
-          smooth: 0.3,
-          lineStyle: { color: C.line, width: 1.2 },
+          type: "bar",
+          barMaxWidth: 14,
+          barCategoryGap: "35%",
+          labelLayout: { hideOverlap: true },
           data: [],
-          markArea: {
-            silent: true,
-            itemStyle: { color: C.okBand },
-            data: [[{ yAxis: 0 }, { yAxis: this.deadlineMs }]],
-          },
+          label: { position: ["100%", 0], offset: [5, 0], color: C.late, fontFamily: FONT, fontSize: 13, fontWeight: 600 },
           markLine: {
             silent: true,
             symbol: "none",
-            lineStyle: { color: C.late, type: "dashed", width: 1.4 },
-            label: { color: "#fca5a5", fontFamily: MONO, fontSize: 10.5, position: "insideStartTop", formatter: () => `valve deadline ±${this.deadlineMs.toFixed(1)} ms` },
+            animation: false,
+            lineStyle: { color: C.ink, type: "solid", width: 1.5 },
+            label: {
+              color: C.ink,
+              fontFamily: FONT,
+              fontSize: 13,
+              fontWeight: 600,
+              position: "end",
+              distance: 8,
+              lineHeight: 16,
+              formatter: () => `Deadline\n${this.deadlineMs.toFixed(1)} ms`,
+            },
             data: [{ yAxis: this.deadlineMs }],
           },
-        },
-        {
-          name: "firings",
-          type: "scatter",
-          symbolSize: (v, p) => (p.data && p.data.f && !p.data.f.hit ? 11 : 7),
-          itemStyle: {
-            color: (p) => (p.data.f.hit ? matColor(p.data.f.material) : C.late),
-            borderColor: "rgba(0,0,0,0.5)",
-            borderWidth: 1,
-          },
-          data: [],
         },
       ],
       graphic: [
@@ -134,31 +128,26 @@ export class DeadlineCharts {
           left: "center",
           top: "middle",
           id: "empty",
-          style: { text: "waiting for valve firings from QNX…", fill: C.muted, font: `12px ${MONO}` },
+          style: { text: "Waiting for the first valve opening from QNX", fill: C.ink2, font: `15px ${FONT}` },
         },
       ],
     });
 
     this.hist.setOption({
-      backgroundColor: "transparent",
-      animationDurationUpdate: 250,
-      grid: { left: 44, right: 14, top: 40, bottom: 24 },
-      tooltip: { ...tooltip, trigger: "axis", axisPointer: { type: "shadow" }, formatter: (ps) => `${ps[0].name}: <b>${ps[0].value}</b> firings` },
-      title: {
-        text: "",
-        right: 14,
-        top: 0,
-        textStyle: { color: C.text, fontFamily: MONO, fontSize: 11, fontWeight: 500 },
+      ...base,
+      grid: { left: 8, right: 8, top: 32, bottom: 28 },
+      tooltip: {
+        ...tooltip,
+        formatter: (ps) => `${ps[0].name === "Late" ? "Late" : `${ps[0].name} ms`}: <b>${ps[0].value}</b>`,
       },
-      xAxis: { ...this._baseAxis(), type: "category", data: [], splitLine: { show: false } },
-      yAxis: { ...this._baseAxis(), type: "value", minInterval: 1, name: "firings", nameGap: 8 },
+      xAxis: { ...category, axisLabel: { ...axis.axisLabel, interval: 0 } },
+      yAxis: { ...axis, type: "value", minInterval: 1, axisLabel: { show: false }, splitLine: { show: false } },
       series: [
         {
           type: "bar",
-          barWidth: "62%",
+          barCategoryGap: "12%",
           data: [],
-          itemStyle: { borderRadius: [3, 3, 0, 0] },
-          label: { show: true, position: "top", color: C.text, fontFamily: MONO, fontSize: 10, formatter: (p) => (p.value ? p.value : "") },
+          label: { show: true, position: "top", color: C.ink, fontFamily: FONT, fontSize: 14, fontWeight: 600, formatter: (p) => p.value || "" },
         },
       ],
     });
@@ -194,55 +183,41 @@ export class DeadlineCharts {
     const dl = this.deadlineMs;
     const fs = this.firings;
     const maxMs = fs.reduce((m, f) => Math.max(m, f.ms), 0);
-    const yMax = Math.max(dl * 1.25, maxMs * 1.1);
 
+    // One very late valve must not flatten the rest: the axis stops at three windows, and a bar
+    // that runs past the top carries its real value.
+    const yMax = Math.ceil(Math.min(Math.max(dl * 1.25, maxMs * 1.08), dl * 3) / 2) * 2;
+
+    // Keep at least 40 slots so the first bars do not start out huge
+    const slots = fs.map((f) => String(f.n));
+    for (let n = fs.length ? fs[fs.length - 1].n + 1 : 1; slots.length < 40; n++) slots.push(String(n));
     this.tl.setOption({
-      yAxis: { max: Number(yMax.toFixed(2)) },
-      xAxis: fs.length ? { min: fs[0].n, max: Math.max(fs[0].n + 10, fs[fs.length - 1].n) } : { min: 0, max: 10 },
+      xAxis: { data: slots },
+      yAxis: { max: yMax, axisLabel: { formatter: (v) => `${v}${v === yMax && maxMs > yMax ? "+" : ""} ms` } },
       series: [
         {
-          data: fs.map((f) => [f.n, f.ms]),
-          markArea: { data: [[{ yAxis: 0 }, { yAxis: dl }]] },
+          data: fs.map((f) => ({
+            value: Math.min(f.ms, yMax),
+            f,
+            itemStyle: { color: f.hit ? C.normal : C.late },
+            label: { show: f.ms > yMax, formatter: fmtMs(f.ms) },
+          })),
           markLine: { data: [{ yAxis: dl }] },
         },
-        { data: fs.map((f) => ({ value: [f.n, f.ms], f })) },
       ],
       graphic: [{ id: "empty", invisible: fs.length > 0 }],
     });
 
-    // Bins scale with the window: quarters of the deadline, then "late".
-    const edges = [0, dl * 0.05, dl * 0.1, dl * 0.25, dl * 0.5, dl];
-    const names = edges.slice(1).map((e, i) => `≤${fmtMs(e).replace(" ", "")}`);
-    names.push("late");
-    const counts = new Array(names.length).fill(0);
-    for (const f of fs) {
-      let k = edges.length - 1; // late
-      for (let i = 1; i < edges.length; i++) {
-        if (f.ms <= edges[i]) {
-          k = i - 1;
-          break;
-        }
-      }
-      counts[k]++;
-    }
-    const onTime = fs.filter((f) => f.hit).length;
-    const sorted = fs.map((f) => f.ms).sort((a, b) => a - b);
-    const median = sorted.length ? sorted[Math.floor((sorted.length - 1) / 2)] : 0;
+    // One bin per millisecond; the last one is cut at the deadline. "Late" uses the verdict taken
+    // when the valve opened, so moving the belt-speed slider does not rewrite history.
+    const bins = Math.ceil(dl - 1e-9);
+    const names = Array.from({ length: bins }, (_, i) => `${i}–${i === bins - 1 ? Number(dl.toFixed(1)) : i + 1}`);
+    names.push("Late");
+    const counts = new Array(bins + 1).fill(0);
+    for (const f of fs) counts[f.hit ? Math.min(bins - 1, Math.floor(f.ms)) : bins]++;
     this.hist.setOption({
-      title: {
-        text: fs.length
-          ? `${onTime}/${fs.length} on time · median ${fmtMs(median)} · worst ${fmtMs(maxMs)}`
-          : "",
-      },
       xAxis: { data: names },
-      series: [
-        {
-          data: counts.map((v, i) => ({
-            value: v,
-            itemStyle: { color: i === counts.length - 1 ? C.late : C.ok, opacity: i === counts.length - 1 ? 0.9 : 0.55 + 0.45 * (1 - i / counts.length) },
-          })),
-        },
-      ],
+      series: [{ data: counts.map((v, i) => ({ value: v, itemStyle: { color: i === bins ? C.late : C.normal } })) }],
     });
   }
 }
