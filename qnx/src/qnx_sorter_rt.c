@@ -81,6 +81,7 @@
 #define PULSE_SHUTDOWN      (_PULSE_CODE_MINAVAIL + 2)
 #define PULSE_VALVE_CLOSE   (_PULSE_CODE_MINAVAIL + 3)
 #define RT_ACTUATOR_PRIO    PRIO_ACTUATOR
+#define VALVE_TIMER_TOLERANCE_NS 100000L /* 100 us */
 #define STRESS_WORKER_PRIO  PRIO_STRESS
 #endif
 
@@ -557,6 +558,16 @@ int schedule_sort_abs(int item_id, const char *material, int nozzle, uint64_t ta
     memset(&its, 0, sizeof(its));
     its.it_value.tv_sec  = (time_t)(arm_ns / 1000000000ULL);
     its.it_value.tv_nsec = (long)(arm_ns % 1000000000ULL);
+
+    /* Ask for a tolerance below the clock period, so the kernel does not round the expiry to a tick. */
+    struct itimerspec tol;
+    memset(&tol, 0, sizeof(tol));
+    tol.it_value.tv_nsec = VALVE_TIMER_TOLERANCE_NS;
+    if (timer_settime(g_jobs[slot].qnx_timer, TIMER_TOLERANCE, &tol, NULL) != 0) {
+        static bool warned = false;
+        if (!warned) perror("[QNX-RT] TIMER_TOLERANCE (using the default timer resolution)");
+        warned = true;
+    }
 
     int rc = timer_settime(g_jobs[slot].qnx_timer, TIMER_ABSTIME, &its, NULL);
     if (rc != 0) {
@@ -1098,11 +1109,11 @@ int main(int argc, char **argv) {
     if (uname(&uts) == 0) {
 #ifdef __QNXNTO__
         snprintf(g_os_banner, sizeof(g_os_banner),
-                 "%s %s %s (%s | Microkernel SCHED_FIFO Prio %d + SIGEV_PULSE)",
+                 "%.40s %.40s %.40s (%.40s | Microkernel SCHED_FIFO Prio %d + SIGEV_PULSE)",
                  uts.sysname, uts.release, uts.machine, uts.nodename, RT_ACTUATOR_PRIO);
 #else
         snprintf(g_os_banner, sizeof(g_os_banner),
-                 "%s %s %s (host dev build, not QNX)",
+                 "%.40s %.40s %.40s (host dev build, not QNX)",
                  uts.sysname, uts.release, uts.machine);
 #endif
     } else {
