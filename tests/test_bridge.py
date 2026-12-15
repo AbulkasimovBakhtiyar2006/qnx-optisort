@@ -35,7 +35,8 @@ class FakeController(object):
         self.conns = []
         self.running = True
         self.lock = threading.Lock()
-        threading.Thread(target=self._accept, daemon=True).start()
+        self.acceptor = threading.Thread(target=self._accept, daemon=True)
+        self.acceptor.start()
 
     def _accept(self):
         while self.running:
@@ -83,12 +84,20 @@ class FakeController(object):
 
     def close(self):
         self.running = False
-        self.drop_all()
+        # On Linux close() alone does not wake a thread blocked in accept(); left behind, it can take
+        # the connection meant for the next test's controller once the descriptor is reused.
+        try:
+            self.srv.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # macOS: a listening socket is "not connected"; there close() wakes accept()
         self.srv.close()
+        self.acceptor.join(2)
+        self.drop_all()
 
 
 class BridgeBase(common.TempDirMixin):
     TOKEN = None
+    SLOW_DNS = False
 
     def setUp(self):
         if not common.have("openssl"):
@@ -114,6 +123,10 @@ class BridgeBase(common.TempDirMixin):
         })
         if self.TOKEN:
             env["OPTISORT_TOKEN"] = self.TOKEN
+        if self.SLOW_DNS:  # reverse lookups hang, as on a network without working DNS
+            _w(os.path.join(root, "sitecustomize.py"),
+               "import socket, time\nsocket.gethostbyaddr = lambda host: time.sleep(60)\n")
+            env["PYTHONPATH"] = root
         self.logpath = os.path.join(root, "bridge.log")
         self.logf = open(self.logpath, "wb")
         self.proc = subprocess.Popen([sys.executable, os.path.join(root, "server", "bridge_server.py")],
@@ -281,6 +294,14 @@ class BridgeNoTokenTests(BridgeBase, unittest.TestCase):
             time.sleep(0.1)
         self.assertTrue(self.fake.first_lines, "bridge never connected")
         self.assertNotEqual(json.loads(self.fake.first_lines[0]).get("cmd"), "AUTH")
+
+
+class BridgeSlowDnsTests(BridgeBase, unittest.TestCase):
+    SLOW_DNS = True
+
+    def test_starts_without_reverse_dns(self):
+        st, _, _ = self.req("GET", "/api/status")  # setUp fails if the port does not open in time
+        self.assertEqual(st, 200)
 
 
 if __name__ == "__main__":

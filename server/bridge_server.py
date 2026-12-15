@@ -39,6 +39,7 @@ import queue
 import re
 import signal
 import socket
+import socketserver
 import ssl
 import subprocess
 import sys
@@ -855,6 +856,12 @@ class BridgeHTTPHandler(http.server.SimpleHTTPRequestHandler):
 class ThreadedHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def server_bind(self):
+        # HTTPServer.server_bind() calls socket.getfqdn(): a reverse DNS lookup that can block for many
+        # seconds before the port opens when the network has no working DNS. The name is not used here.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def maybe_spawn_non_rtos_daemon():
