@@ -16,7 +16,19 @@
 
 ![OptiSort dashboard connected to QNX 8.0 in QEMU: the 3D sorting line with a count under each chute, the on-time result beside it, and the lateness of every valve opening against the 5.8 ms deadline below](./docs/images/dashboard.jpg)
 
-*The dashboard connected to QNX 8.0 in QEMU. In QEMU some firings do miss the window: in runs of 60 ejections we saw 55 to 60 on time, and the result varies between runs.*
+*In QEMU some firings do miss the window: in runs of 60 ejections we saw 55 to 60 on time, and the result varies between runs.*
+
+## Quick start
+
+```bash
+git clone https://github.com/AbulkasimovBakhtiyar2006/qnx-optisort.git && cd qnx-optisort
+make -C qnx host
+python3 server/bridge_server.py
+```
+
+Open `http://localhost:8080`. You need Python 3.9+, a C compiler, `make` and `openssl`.
+
+This starts the dashboard with the host dev build, which is **not QNX** and shows no timing results. For the real controller, [build and boot the QNX 8.0 target in QEMU](#2-build--run-the-native-qnx-80-target-in-qemu); the dashboard switches to it by itself.
 
 ---
 
@@ -24,20 +36,7 @@
 
 At `2.4 m/s` a `±14 mm` blast zone is a `±5.8 ms` window. A general-purpose scheduler can let a busy machine delay the thread that opens the valve by more than that; on QNX the actuator runs at a fixed priority (63) above all our other threads and is woken by a kernel timer pulse, so the question we can actually measure is how often it still fires inside the window while our own stress threads load the CPUs.
 
-```
- camera (browser, or Sensor Framework on the target)
-     |  raw 160x100 RGBA frames, TCP :9100 (JSON lines + binary)
-     v
- bridge_server.py (host)  <----- SSE / HTTP(S) ------>  dashboard, Quest browser
-     |
-     v   on QNX 8.0
- tcp_link (prio 20) --> vision (prio 30): classify, track, trigger gate
-                          |  schedule the valve: timer_create + SIGEV_PULSE
-                          v
-                    actuator (SCHED_FIFO prio 63): MsgReceivePulse -> GPIO valve
-                          |
-                          +--> FIRE_NOZZLE event (lateness) --> sender thread --> bridge
-```
+![OptiSort camera-to-valve pipeline: browser frames go through the bridge over TCP :9100 to the QNX 8.0 target, where vision schedules a kernel timer pulse that wakes the priority 63 actuator to open the valve; lateness events return to the bridge](./docs/images/architecture.jpg)
 
 ## What was run, and what was not
 
@@ -174,71 +173,9 @@ WITH_CAMAPI=1 ./scripts/provision_qnx8_docker.sh   # one-time: add the Sensor Fr
 
 On the dashboard, switch the Optical Sensor card to **QNX vision**. The browser then stops deciding: it streams raw 160×100 frames (the digital twin's overhead camera, or your webcam with **Webcam: Live**) to the target, and QNX classifies, schedules and fires. The browser keeps its clock synchronised with QNX (`SYNC`), so every frame carries its capture time on the QNX clock and the valve is scheduled against when the pixels were taken. Dashed white boxes on the camera view are what QNX saw.
 
-A camera plugged into the target (Raspberry Pi):
+Raspberry Pi wiring, a camera plugged into the target, MJPEG webcams, fixed exposure and the TensorFlow Lite classifier: [`docs/hardware.md`](./docs/hardware.md).
 
-```bash
-# on the Pi, a USB webcam in YUYV through the Sensor Framework
-sensor -U 521:521 -r /data/share/sensor -c /system/etc/config/sensor/usb/usb_camera.conf &
-./qnx_sorter_rt --list-cameras
-./qnx_sorter_rt --camera 1            # add --belt-camera for a camera above a dark belt
-```
-
-**MJPEG-only webcams.** Most USB webcams stream YUYV only at 640×480 or below and MJPEG above it. The build turns MJPEG support on automatically when the SDP has `turbojpeg.h` (`make -C qnx info` shows `TURBOJPEG=1`; force with `TURBOJPEG=1|0`). Start the sensor service on the JPEG config, which needs `create_window = false` and `memory_allocator_type = from_sensor`:
-
-```bash
-sensor -U 521:521 -r /data/share/sensor -c /system/etc/config/sensor/usb/usb_camera_jpeg.conf &
-./qnx_sorter_rt --camera 1 --cam-mjpeg --cam-res 1280x720 --cam-fps 30
-```
-
-Raw formats are preferred when the camera offers them; `--cam-mjpeg` picks MJPEG first. libjpeg-turbo scales in the DCT, so each frame is decoded only down to the smallest size that still covers the 160×100 grid. Truncated USB frames are dropped; the decode time and the dropped-frame count appear in the dashboard's camera status.
-
-**Fixed exposure.** `SPECULAR_METAL` finds metal by highlights above a luma threshold, and auto exposure moves that threshold every time a bright object enters the frame. Lock it:
-
-```bash
-./qnx_sorter_rt --camera 1 --shutter 1/500 --iso 200     # manual; --shutter alone = shutter priority
-./qnx_sorter_rt --camera 1 --ev -0.7                      # or keep auto exposure, a bit darker
-```
-
-Values are clamped to what the camera reports it supports; cameras without manual exposure keep auto exposure and say so in the log.
-
-**TensorFlow Lite classifier.** Build the TFLite port from [qnx-ports/build-files](https://github.com/qnx-ports/build-files) as in [ai-camera-app](https://gitlab.com/qnx/projects/ai-camera-app), then `make -C qnx qnx TFLITE_SRC=... TFLITE_BUILD=...` and run with `--tflite-model model.tflite --tflite-labels labels.txt`. A model exported from Teachable Machine with classes such as *metal / plastic / battery* works as is (labels are mapped to chutes by keyword).
-
-To train a model on your own camera and objects, collect the crops the model will see, fix their labels, and train on the host:
-
-```bash
-# 1. on the target (or the host dev build fed by the browser webcam in "QNX vision" mode)
-./qnx_sorter_rt --camera 1 --dump-dir /data/share/optisort/dataset --dump-every 3 --dump-max 3000
-#    -> metal/ plastic/ hazard/ unknown/ with one PPM per detected object (the pixel classifier's guess)
-# 2. copy the folder back, move wrongly guessed crops to the right folder
-scp -r qnxuser@<pi-ip>:/data/share/optisort/dataset ./dataset
-python3 tools/train_tflite_classifier.py dataset --check      # counts per label, no TensorFlow needed
-# 3. train (pip install tensorflow pillow numpy) and deploy
-python3 tools/train_tflite_classifier.py dataset -o build/model           # add --quantize for a uint8 model
-./qnx_sorter_rt --camera 1 --tflite-model optisort_materials.tflite --tflite-labels labels.txt
-```
-
-Crops are written by the vision thread (priority 30) after the trigger gate, so dataset capture never delays an ejection. The crop and the input scaling match `tflite_classifier.cc`, so the model is trained on exactly what it sees on QNX.
-
-### 5. Raspberry Pi 4/5 wiring (QNX 8.0 quick start image)
-
-| Function | BCM GPIO (pin) | Option |
-|---|---|---|
-| Valve / LED / relay, chute 01 METAL | GPIO17 (11) | `--valve1` |
-| Valve / LED / relay, chute 02 PLASTIC | GPIO27 (13) | `--valve2` |
-| Valve / LED / relay, chute 03 LI-ION | GPIO22 (15) | `--valve3` |
-| SG90 diverter servo (hardware PWM) | GPIO18 (12) | `--servo` |
-| PIR HC-SR501 or IR break-beam | GPIO23 (16) | `--presence`, `--sensor-gate` |
-| HC-SR04 trigger / echo (echo through a 5V→3.3V divider) | GPIO24 (18) / GPIO25 (22) | `--us-trig`, `--us-echo` |
-
-Valve pulse length: `--valve-ms 40`. With `--sensor-gate`, a presence edge ejects the last object the camera classified. Deploy and point the bridge at the Pi:
-
-```bash
-./scripts/build_qnx.sh
-QNX_HOST_ADDR=<pi-ip> QNX_SSH_PORT=22 QNX_SSH_USER=qnxuser ./scripts/deploy_to_qnx8.sh --camera 1 --sensor-gate
-OPTISORT_QNX_HOST=<pi-ip> python3 server/bridge_server.py
-```
-
-### 6. Kernel trace in Perfetto
+### 5. Kernel trace in Perfetto
 
 Dashboard → **Kernel trace → Capture 2 s trace → Open in Perfetto**, or from a shell:
 
@@ -248,7 +185,7 @@ Dashboard → **Kernel trace → Capture 2 s trace → Open in Perfetto**, or fr
 
 Output goes to `build/traces/` (`*.json` for [ui.perfetto.dev](https://ui.perfetto.dev), `*.summary.json` with the actuator's READY → RUNNING latency).
 
-### 7. Tests and smoke test
+### 6. Tests and smoke test
 
 ```bash
 make -C tests                                  # project tests (see tests/Makefile for what they cover)
