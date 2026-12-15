@@ -14,6 +14,10 @@
 |---|---|
 | Actuator thread (SCHED_FIFO 63) woken by kernel timer pulses, vision on camera frames, TCP link to the bridge, optional GPIO / camera code | Python bridge (`server/bridge_server.py`), web dashboard and WebXR digital twin (`web/`), trace converter, tests |
 
+![OptiSort dashboard connected to QNX 8.0 in QEMU: the 3D sorting line on the left, valve firings against the 5.8 ms deadline on the right](./docs/images/dashboard.jpg)
+
+*The dashboard connected to QNX 8.0 in QEMU. In QEMU some firings do miss the window: in runs of 60 ejections we saw 55 to 60 on time, and the result varies between runs.*
+
 ---
 
 ## Why a real-time OS here
@@ -284,7 +288,7 @@ How to read the numbers:
 
 * The lateness shown for an ejection includes late **decisions**: if the vision (or the browser) decides after the deadline, the firing is counted late even when the actuator thread itself woke on time. It is a measure of the whole chain, not of the scheduler alone.
 * Network events (`FIRE_NOZZLE`, telemetry) are written to the socket by a separate sender thread, so a slow client cannot delay the actuator.
-* The kernel trace measures the actuator's READY → RUNNING latency and which thread had last run on its CPU. In the one capture we have, 2 of 11 wake-ups followed one of our stress workers on the same CPU; the converter reports each controller process separately and warns when more than one is in the trace (that capture had two, and the converter's earlier summary of it was stale). Re-capture with a single controller running before quoting it.
+* The kernel trace measures the actuator's READY → RUNNING latency and which thread had last run on its CPU. In a 2 s capture on the QEMU target (one controller, 4 stress threads) the actuator woke 4 times, 3 of them on a CPU that had just been running one of our stress workers, with a READY → RUNNING time of 25 to 126 µs (median 47 µs). That is a small sample; capture your own with the button or the script above.
 * Classification accuracy on real objects has **not been measured yet**; `python3 tools/eval_classifier.py DATASET` is the tool for it.
 
 ---
